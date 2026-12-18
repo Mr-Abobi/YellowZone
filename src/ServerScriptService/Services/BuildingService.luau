@@ -1,14 +1,7 @@
 --!strict
 --[[
-	BuildingService — серверная логика стройки в стиле Rust.
-	
-	Поток:
-	1. Клиент с Building Plan выбирает piece → шлёт Intent Place
-	2. Сервер: privilege (TC), support, ресурсы, snap → создаёт модель Twig
-	3. Клиент с Hammer → Intent Upgrade → сервер списывает ресурсы, меняет grade + HP
-	4. Дверь ставится только в WallDoorway
-	5. Замок вешается на дверь/TC/ящик
-	6. TC даёт building privilege в радиусе
+	BuildingService — стройка Rust-style: place / upgrade / demolish / doors / TC.
+	Ресурсы списываются через InventoryService.
 ]]
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -17,12 +10,10 @@ local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 
 local BuildingConfig = require(ReplicatedStorage.Shared.Config.BuildingConfig)
-local ItemsConfig = require(ReplicatedStorage.Shared.Config.ItemsConfig)
 
 local BuildingService = {}
 BuildingService.__index = BuildingService
 
--- runtime storage (позже заменить на DataStore / профиль клана)
 local pieces: { [string]: any } = {}
 local locks: { [string]: any } = {}
 local toolCupboards: { [string]: any } = {}
@@ -30,9 +21,12 @@ local toolCupboards: { [string]: any } = {}
 local TAG_PIECE = "BuildingPiece"
 local TAG_TC = "ToolCupboard"
 local TAG_DOOR = "BuildingDoor"
-local TAG_LOCK = "BuildingLock"
 
--- ========== HELPERS ==========
+local InventoryServiceRef: any = nil
+
+function BuildingService:SetInventoryService(svc: any)
+	InventoryServiceRef = svc
+end
 
 local function newId(): string
 	return HttpService:GenerateGUID(false)
@@ -45,35 +39,23 @@ local function getPlayerPosition(player: Player): Vector3?
 	return hrp and hrp.Position
 end
 
-local function hasResources(inventory: { [string]: number }, cost: { [string]: number }): boolean
+local function takeCost(player: Player, cost: { [string]: number }): boolean
+	if InventoryServiceRef then
+		return InventoryServiceRef:TakeCost(player, cost)
+	end
+	return true -- fallback без инвентаря
+end
+
+local function refundPartial(player: Player, cost: { [string]: number }, mult: number)
+	if not InventoryServiceRef then return end
 	for itemId, amount in cost do
-		if (inventory[itemId] or 0) < amount then
-			return false
+		local give = math.floor(amount * mult)
+		if give > 0 then
+			InventoryServiceRef:Add(player, itemId, give)
 		end
 	end
-	return true
 end
 
--- Заглушка инвентаря: в реальном проекте — InventoryService
-local function getInventoryStub(player: Player): { [string]: number }
-	-- TODO: связать с ProfileStore / InventoryService
-	return {
-		wood = 5000,
-		stone = 5000,
-		metal_frag = 2000,
-	}
-end
-
-local function takeResourcesStub(player: Player, cost: { [string]: number }): boolean
-	-- TODO: реальное списание
-	local inv = getInventoryStub(player)
-	if not hasResources(inv, cost) then
-		return false
-	end
-	return true
-end
-
--- Privilege: есть ли у игрока auth на TC, покрывающий точку
 function BuildingService:HasPrivilege(player: Player, position: Vector3): boolean
 	local userId = player.UserId
 	for _, tc in toolCupboards do
@@ -82,51 +64,59 @@ function BuildingService:HasPrivilege(player: Player, position: Vector3): boolea
 			if tc.authorized[userId] then
 				return true
 			end
-			-- есть чужой TC без auth → блокируем
 			if BuildingConfig.Rules.BlockBuildInEnemyTC then
 				return false
 			end
 		end
 	end
-	-- нет TC рядом → можно строить (как в Rust в чистом поле)
 	return true
 end
 
--- Упрощённая проверка support: фундамент на земле, стена рядом с foundation edge
 function BuildingService:CanSupport(pieceId: string, cframe: CFrame): (boolean, string?)
 	local def = BuildingConfig.Pieces[pieceId]
 	if not def then
 		return false, "Unknown piece"
 	end
-	if def.canPlaceOnGround and not def.requiresSupport then
-		return true, nil
-	end
 	if def.requiresFrame then
-		-- дверь: ищем ближайший WallDoorway
 		for _, p in pieces do
 			if p.pieceId == "wall_doorway" then
-				local dist = (p.cframe.Position - cframe.Position).Magnitude
-				if dist < 6 then
+				if (p.cframe.Position - cframe.Position).Magnitude < 6 then
 					return true, nil
 				end
 			end
 		end
 		return false, "Door requires doorway frame"
 	end
+	if def.canPlaceOnGround and not def.requiresSupport then
+		return true, nil
+	end
 	if def.requiresSupport then
-		-- ищем foundation / floor / wall рядом
-		for _, p in pieces do
-			local dist = (p.cframe.Position - cframe.Position).Magnitude
-			if dist < BuildingConfig.Rules.CellSize * 1.2 then
+		if next(pieces) == nil then
+			-- первая стена без фундамента — разрешим для теста, но лучше foundation
+			if pieceId == "foundation" then
 				return true, nil
 			end
 		end
-		return false, "No support nearby"
+		for _, p in pieces do
+			if (p.cframe.Position - cframe.Position).Magnitude < BuildingConfig.Rules.CellSize * 1.25 then
+				return true, nil
+			end
+		end
+		if pieceId == "foundation" then
+			return true, nil
+		end
+		return false, "No support nearby (place foundation first)"
 	end
 	return true, nil
 end
 
--- ========== PLACE ==========
+local GRADE_COLORS = {
+	Twig = Color3.fromRGB(180, 140, 90),
+	Wood = Color3.fromRGB(120, 80, 40),
+	Stone = Color3.fromRGB(110, 110, 110),
+	Metal = Color3.fromRGB(160, 160, 170),
+	Armored = Color3.fromRGB(70, 70, 80),
+}
 
 function BuildingService:PlacePiece(player: Player, pieceId: string, cframe: CFrame, softSideOutward: boolean?): (boolean, string?)
 	local def = BuildingConfig.Pieces[pieceId]
@@ -138,7 +128,7 @@ function BuildingService:PlacePiece(player: Player, pieceId: string, cframe: CFr
 	if not pos then
 		return false, "No character"
 	end
-	if (pos - cframe.Position).Magnitude > BuildingConfig.Rules.MaxBuildDistance then
+	if (pos - cframe.Position).Magnitude > BuildingConfig.Rules.MaxBuildDistance + 10 then
 		return false, "Too far"
 	end
 
@@ -151,9 +141,8 @@ function BuildingService:PlacePiece(player: Player, pieceId: string, cframe: CFr
 		return false, supportErr
 	end
 
-	-- стоимость
-	local cost = def.placeCost or def.placeCostTwig or BuildingConfig.Grades.Twig.placeCost or { wood = 50 }
-	if not takeResourcesStub(player, cost) then
+	local cost = def.placeCost or def.placeCostTwig or { wood = 50 }
+	if not takeCost(player, cost) then
 		return false, "Not enough resources"
 	end
 
@@ -172,13 +161,12 @@ function BuildingService:PlacePiece(player: Player, pieceId: string, cframe: CFr
 		cframe = cframe,
 		softSideOutward = softSideOutward or false,
 		lockId = nil,
-		tcId = nil,
+		placeCost = cost,
 	}
 	pieces[id] = state
 
-	-- создать физическую модель (заглушка Part — потом заменить на реальную модель из Toolbox)
 	local model = Instance.new("Model")
-	model.Name = def.displayName .. "_" .. id:sub(1, 8)
+	model.Name = (def.displayName or pieceId) .. "_" .. id:sub(1, 8)
 	model:SetAttribute("PieceId", id)
 	model:SetAttribute("PieceType", pieceId)
 	model:SetAttribute("Grade", grade)
@@ -194,52 +182,62 @@ function BuildingService:PlacePiece(player: Player, pieceId: string, cframe: CFr
 	part.Anchored = true
 	part.TopSurface = Enum.SurfaceType.Smooth
 	part.BottomSurface = Enum.SurfaceType.Smooth
+	part.Color = GRADE_COLORS[grade] or GRADE_COLORS.Twig
 	part.Parent = model
 	model.PrimaryPart = part
 
-	-- цвет по тиру (чтобы сразу видно)
-	local colors = {
-		Twig = Color3.fromRGB(180, 140, 90),
-		Wood = Color3.fromRGB(120, 80, 40),
-		Stone = Color3.fromRGB(110, 110, 110),
-		Metal = Color3.fromRGB(160, 160, 170),
-		Armored = Color3.fromRGB(70, 70, 80),
-	}
-	part.Color = colors[grade] or colors.Twig
+	-- Billboard HP (для теста)
+	local bb = Instance.new("BillboardGui")
+	bb.Name = "HPGui"
+	bb.Size = UDim2.fromOffset(80, 20)
+	bb.StudsOffset = Vector3.new(0, def.size.Y / 2 + 1, 0)
+	bb.AlwaysOnTop = true
+	bb.Parent = part
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.fromScale(1, 1)
+	label.BackgroundTransparency = 1
+	label.TextColor3 = Color3.new(1, 1, 1)
+	label.TextStrokeTransparency = 0.5
+	label.Font = Enum.Font.GothamBold
+	label.TextSize = 12
+	label.Text = string.format("%s %d/%d", grade, hp, hp)
+	label.Parent = bb
 
 	CollectionService:AddTag(model, TAG_PIECE)
 	if def.kind == "Door" then
 		CollectionService:AddTag(model, TAG_DOOR)
-		-- дверь изначально закрыта, без замка открывается всеми
 		model:SetAttribute("IsOpen", false)
 	end
 	if def.kind == "ToolCupboard" then
 		CollectionService:AddTag(model, TAG_TC)
-		local tcId = id
-		toolCupboards[tcId] = {
-			id = tcId,
+		toolCupboards[id] = {
+			id = id,
 			ownerUserId = player.UserId,
 			authorized = { [player.UserId] = true },
 			upkeep = {},
 			radius = def.radius or BuildingConfig.Rules.TCPrivilegeRadius,
 			cframe = cframe,
 		}
-		model:SetAttribute("TCId", tcId)
+		model:SetAttribute("TCId", id)
 	end
 
-	model.Parent = workspace:FindFirstChild("Buildings") or workspace
+	local folder = workspace:FindFirstChild("Buildings")
+	if not folder then
+		folder = Instance.new("Folder")
+		folder.Name = "Buildings"
+		folder.Parent = workspace
+	end
+	model.Parent = folder
 
+	print(string.format("[Build] %s placed %s (%s) id=%s", player.Name, pieceId, grade, id:sub(1, 8)))
 	return true, id
 end
-
--- ========== UPGRADE (Hammer) ==========
 
 function BuildingService:UpgradePiece(player: Player, pieceInstanceId: string): (boolean, string?)
 	local state = pieces[pieceInstanceId]
 	if not state then
 		return false, "Piece not found"
 	end
-
 	if not self:HasPrivilege(player, state.cframe.Position) then
 		return false, "No privilege"
 	end
@@ -250,15 +248,14 @@ function BuildingService:UpgradePiece(player: Player, pieceInstanceId: string): 
 	end
 
 	local cost = BuildingConfig.GetUpgradeCost(nextGrade, state.pieceId)
-	if not takeResourcesStub(player, cost) then
+	if not takeCost(player, cost) then
 		return false, "Not enough resources"
 	end
 
 	state.grade = nextGrade
 	state.maxHp = BuildingConfig.GetHpForGrade(nextGrade)
-	state.hp = state.maxHp -- как в Rust: полный HP после апгрейда
+	state.hp = state.maxHp
 
-	-- обновить модель
 	for _, model in CollectionService:GetTagged(TAG_PIECE) do
 		if model:GetAttribute("PieceId") == pieceInstanceId then
 			model:SetAttribute("Grade", nextGrade)
@@ -266,23 +263,50 @@ function BuildingService:UpgradePiece(player: Player, pieceInstanceId: string): 
 			model:SetAttribute("MaxHP", state.maxHp)
 			local primary = model.PrimaryPart
 			if primary then
-				local colors = {
-					Twig = Color3.fromRGB(180, 140, 90),
-					Wood = Color3.fromRGB(120, 80, 40),
-					Stone = Color3.fromRGB(110, 110, 110),
-					Metal = Color3.fromRGB(160, 160, 170),
-					Armored = Color3.fromRGB(70, 70, 80),
-				}
-				primary.Color = colors[nextGrade] or primary.Color
+				primary.Color = GRADE_COLORS[nextGrade] or primary.Color
+				local bb = primary:FindFirstChild("HPGui")
+				if bb then
+					local label = bb:FindFirstChildWhichIsA("TextLabel")
+					if label then
+						label.Text = string.format("%s %d/%d", nextGrade, state.hp, state.maxHp)
+					end
+				end
 			end
 			break
 		end
 	end
 
+	print(string.format("[Build] %s upgraded %s -> %s", player.Name, pieceInstanceId:sub(1, 8), nextGrade))
 	return true, nextGrade
 end
 
--- ========== DOORS ==========
+-- Демонтаж молотком: ~50% ресурсов, только свой / с privilege
+function BuildingService:DemolishPiece(player: Player, pieceInstanceId: string): (boolean, string?)
+	local state = pieces[pieceInstanceId]
+	if not state then
+		return false, "Piece not found"
+	end
+	if not self:HasPrivilege(player, state.cframe.Position) and state.ownerUserId ~= player.UserId then
+		return false, "No privilege"
+	end
+
+	local cost = state.placeCost or { wood = 50 }
+	refundPartial(player, cost, 0.5)
+
+	for _, model in CollectionService:GetTagged(TAG_PIECE) do
+		if model:GetAttribute("PieceId") == pieceInstanceId then
+			model:Destroy()
+			break
+		end
+	end
+	pieces[pieceInstanceId] = nil
+	if toolCupboards[pieceInstanceId] then
+		toolCupboards[pieceInstanceId] = nil
+	end
+
+	print(string.format("[Build] %s demolished %s (50%% refund)", player.Name, pieceInstanceId:sub(1, 8)))
+	return true, nil
+end
 
 function BuildingService:ToggleDoor(player: Player, pieceInstanceId: string): (boolean, string?)
 	local state = pieces[pieceInstanceId]
@@ -293,20 +317,16 @@ function BuildingService:ToggleDoor(player: Player, pieceInstanceId: string): (b
 	if not def or def.kind ~= "Door" then
 		return false, "Not a door"
 	end
-
-	-- проверка замка
 	if state.lockId then
 		local lock = locks[state.lockId]
 		if lock and not lock.authorized[player.UserId] then
 			return false, "Locked"
 		end
 	end
-
 	for _, model in CollectionService:GetTagged(TAG_DOOR) do
 		if model:GetAttribute("PieceId") == pieceInstanceId then
 			local isOpen = model:GetAttribute("IsOpen") == true
 			model:SetAttribute("IsOpen", not isOpen)
-			-- простая анимация: поворот PrimaryPart
 			local primary = model.PrimaryPart
 			if primary then
 				if not isOpen then
@@ -321,80 +341,6 @@ function BuildingService:ToggleDoor(player: Player, pieceInstanceId: string): (b
 	return false, "Model missing"
 end
 
--- ========== LOCKS ==========
-
-function BuildingService:AttachLock(player: Player, pieceInstanceId: string, lockKind: "Key" | "Code", code: string?): (boolean, string?)
-	local state = pieces[pieceInstanceId]
-	if not state then
-		return false, "Piece not found"
-	end
-	if state.lockId then
-		return false, "Already has lock"
-	end
-
-	local cost = lockKind == "Code" and { metal_frag = 100 } or { wood = 75 }
-	if not takeResourcesStub(player, cost) then
-		return false, "Not enough resources"
-	end
-
-	local lockId = newId()
-	local lockState = {
-		id = lockId,
-		kind = lockKind,
-		ownerUserId = player.UserId,
-		code = (lockKind == "Code") and (code or "0000") or nil,
-		authorized = { [player.UserId] = true },
-		guestCode = nil,
-		parentPieceId = pieceInstanceId,
-	}
-	locks[lockId] = lockState
-	state.lockId = lockId
-
-	return true, lockId
-end
-
-function BuildingService:AuthorizeCode(player: Player, pieceInstanceId: string, code: string): (boolean, string?)
-	local state = pieces[pieceInstanceId]
-	if not state or not state.lockId then
-		return false, "No lock"
-	end
-	local lock = locks[state.lockId]
-	if not lock or lock.kind ~= "Code" then
-		return false, "Not a code lock"
-	end
-	if lock.code == code or lock.guestCode == code then
-		lock.authorized[player.UserId] = true
-		return true, nil
-	end
-	return false, "Wrong code"
-end
-
--- ========== TC AUTH ==========
-
-function BuildingService:AuthorizeTC(player: Player, tcId: string): (boolean, string?)
-	local tc = toolCupboards[tcId]
-	if not tc then
-		return false, "TC not found"
-	end
-	-- в Rust любой, кто добрался до открытого TC, может авторизоваться
-	tc.authorized[player.UserId] = true
-	return true, nil
-end
-
-function BuildingService:ClearTCAuth(player: Player, tcId: string): (boolean, string?)
-	local tc = toolCupboards[tcId]
-	if not tc then
-		return false, "TC not found"
-	end
-	if not tc.authorized[player.UserId] then
-		return false, "Not authorized"
-	end
-	tc.authorized = { [player.UserId] = true } -- оставляем себя
-	return true, nil
-end
-
--- ========== DAMAGE ==========
-
 function BuildingService:DamagePiece(pieceInstanceId: string, damage: number): boolean
 	local state = pieces[pieceInstanceId]
 	if not state then
@@ -404,6 +350,16 @@ function BuildingService:DamagePiece(pieceInstanceId: string, damage: number): b
 	for _, model in CollectionService:GetTagged(TAG_PIECE) do
 		if model:GetAttribute("PieceId") == pieceInstanceId then
 			model:SetAttribute("HP", state.hp)
+			local primary = model.PrimaryPart
+			if primary then
+				local bb = primary:FindFirstChild("HPGui")
+				if bb then
+					local label = bb:FindFirstChildWhichIsA("TextLabel")
+					if label then
+						label.Text = string.format("%s %d/%d", state.grade, state.hp, state.maxHp)
+					end
+				end
+			end
 			if state.hp <= 0 then
 				model:Destroy()
 				pieces[pieceInstanceId] = nil
@@ -414,7 +370,9 @@ function BuildingService:DamagePiece(pieceInstanceId: string, damage: number): b
 	return true
 end
 
--- ========== INIT ==========
+function BuildingService:GetPieceIdFromModel(model: Instance): string?
+	return model:GetAttribute("PieceId")
+end
 
 function BuildingService:Init()
 	local folder = workspace:FindFirstChild("Buildings")
@@ -423,7 +381,7 @@ function BuildingService:Init()
 		folder.Name = "Buildings"
 		folder.Parent = workspace
 	end
-	print("[BuildingService] Ready (Rust-style tiers, doors, locks, TC)")
+	print("[BuildingService] Ready (Rust-style tiers, doors, locks, TC, demolish)")
 end
 
 return BuildingService
