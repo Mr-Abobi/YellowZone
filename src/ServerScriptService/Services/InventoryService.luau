@@ -1,7 +1,6 @@
 --!strict
 --[[
-	InventoryService — серверный инвентарь + хотбар.
-	Стартовый кит при первом появлении персонажа.
+	InventoryService v0.3 — bag + hotbar, drag-drop MoveSlot, deployables в bag.
 ]]
 
 local Players = game:GetService("Players")
@@ -14,53 +13,19 @@ InventoryService.__index = InventoryService
 
 export type Slot = { id: string, amount: number }
 export type InvData = {
-	bag: { Slot? }, -- 1..BagSize
-	hotbar: { Slot? }, -- 1..HotbarSize
-	equippedHotbarIndex: number?, -- 1..6
+	bag: { Slot? },
+	hotbar: { Slot? },
+	equippedHotbarIndex: number?,
 }
 
-local inventories: { [number]: InvData } = {} -- userId -> data
+local inventories: { [number]: InvData } = {}
 
 local function emptyBag(): { Slot? }
-	local t = table.create(ItemsConfig.BagSize)
-	return t
+	return table.create(ItemsConfig.BagSize)
 end
 
 local function emptyHotbar(): { Slot? }
-	local t = table.create(ItemsConfig.HotbarSize)
-	return t
-end
-
-local function findStack(list: { Slot? }, itemId: string): number?
-	for i, slot in list do
-		if slot and slot.id == itemId then
-			local maxStack = (ItemsConfig.Items[itemId] and ItemsConfig.Items[itemId].stack) or 1
-			if slot.amount < maxStack then
-				return i
-			end
-		end
-	end
-	return nil
-end
-
-local function findEmpty(list: { Slot? }): number?
-	for i = 1, #list do
-		if list[i] == nil then
-			return i
-		end
-	end
-	-- если table.create не заполнил nil-ами до размера
-	for i = 1, (list == inventories[0] and 0 or 99) do
-		if list[i] == nil and i <= ItemsConfig.BagSize then
-			return i
-		end
-	end
-	for i = 1, ItemsConfig.BagSize do
-		if list[i] == nil then
-			return i
-		end
-	end
-	return nil
+	return table.create(ItemsConfig.HotbarSize)
 end
 
 function InventoryService:Get(player: Player): InvData
@@ -101,7 +66,11 @@ function InventoryService:Has(player: Player, cost: { [string]: number }): boole
 	return true
 end
 
-function InventoryService:Add(player: Player, itemId: string, amount: number): boolean
+local function listSize(list: { Slot? }, isHotbar: boolean): number
+	return if isHotbar then ItemsConfig.HotbarSize else ItemsConfig.BagSize
+end
+
+function InventoryService:Add(player: Player, itemId: string, amount: number, preferBag: boolean?): boolean
 	if not ItemsConfig.Items[itemId] then
 		warn("[Inventory] Unknown item", itemId)
 		return false
@@ -109,10 +78,18 @@ function InventoryService:Add(player: Player, itemId: string, amount: number): b
 	local data = self:Get(player)
 	local maxStack = ItemsConfig.Items[itemId].stack or 1
 	local left = amount
+	local prefer = preferBag ~= false -- default bag first for resources/deployables
 
-	local function fillList(list: { Slot? })
+	local function fillList(list: { Slot? }, size: number)
 		while left > 0 do
-			local idx = findStack(list, itemId)
+			local idx: number? = nil
+			for i = 1, size do
+				local slot = list[i]
+				if slot and slot.id == itemId and slot.amount < maxStack then
+					idx = i
+					break
+				end
+			end
 			if idx then
 				local slot = list[idx] :: Slot
 				local space = maxStack - slot.amount
@@ -120,8 +97,8 @@ function InventoryService:Add(player: Player, itemId: string, amount: number): b
 				slot.amount += add
 				left -= add
 			else
-				local empty = nil
-				for i = 1, (list == data.hotbar and ItemsConfig.HotbarSize or ItemsConfig.BagSize) do
+				local empty: number? = nil
+				for i = 1, size do
 					if list[i] == nil then
 						empty = i
 						break
@@ -137,8 +114,13 @@ function InventoryService:Add(player: Player, itemId: string, amount: number): b
 		end
 	end
 
-	fillList(data.hotbar)
-	fillList(data.bag)
+	if prefer then
+		fillList(data.bag, ItemsConfig.BagSize)
+		fillList(data.hotbar, ItemsConfig.HotbarSize)
+	else
+		fillList(data.hotbar, ItemsConfig.HotbarSize)
+		fillList(data.bag, ItemsConfig.BagSize)
+	end
 	self:Sync(player)
 	return left == 0
 end
@@ -150,8 +132,8 @@ function InventoryService:Remove(player: Player, itemId: string, amount: number)
 	local data = self:Get(player)
 	local left = amount
 
-	local function takeFrom(list: { Slot? })
-		for i = #list, 1, -1 do
+	local function takeFrom(list: { Slot? }, size: number)
+		for i = size, 1, -1 do
 			local slot = list[i]
 			if slot and slot.id == itemId and left > 0 then
 				local take = math.min(slot.amount, left)
@@ -164,8 +146,8 @@ function InventoryService:Remove(player: Player, itemId: string, amount: number)
 		end
 	end
 
-	takeFrom(data.bag)
-	takeFrom(data.hotbar)
+	takeFrom(data.bag, ItemsConfig.BagSize)
+	takeFrom(data.hotbar, ItemsConfig.HotbarSize)
 	self:Sync(player)
 	return left == 0
 end
@@ -198,18 +180,80 @@ function InventoryService:SetEquipped(player: Player, index: number)
 	end
 end
 
+-- Drag-drop: move between bag/hotbar (and external crate via separate remotes)
+-- fromContainer / toContainer: "bag" | "hotbar"
+function InventoryService:MoveSlot(
+	player: Player,
+	fromContainer: string,
+	fromIndex: number,
+	toContainer: string,
+	toIndex: number
+): boolean
+	local data = self:Get(player)
+	local fromList = if fromContainer == "hotbar" then data.hotbar else data.bag
+	local toList = if toContainer == "hotbar" then data.hotbar else data.bag
+	local fromSize = if fromContainer == "hotbar" then ItemsConfig.HotbarSize else ItemsConfig.BagSize
+	local toSize = if toContainer == "hotbar" then ItemsConfig.HotbarSize else ItemsConfig.BagSize
+
+	if fromIndex < 1 or fromIndex > fromSize or toIndex < 1 or toIndex > toSize then
+		return false
+	end
+
+	local src = fromList[fromIndex]
+	if not src then
+		return false
+	end
+
+	local dst = toList[toIndex]
+	if not dst then
+		-- empty target: move
+		toList[toIndex] = src
+		fromList[fromIndex] = nil
+	elseif dst.id == src.id then
+		-- stack
+		local maxStack = (ItemsConfig.Items[src.id] and ItemsConfig.Items[src.id].stack) or 1
+		local space = maxStack - dst.amount
+		if space <= 0 then
+			-- swap
+			fromList[fromIndex] = dst
+			toList[toIndex] = src
+		else
+			local move = math.min(space, src.amount)
+			dst.amount += move
+			src.amount -= move
+			if src.amount <= 0 then
+				fromList[fromIndex] = nil
+			end
+		end
+	else
+		-- swap different items
+		fromList[fromIndex] = dst
+		toList[toIndex] = src
+	end
+
+	self:Sync(player)
+	return true
+end
+
 function InventoryService:GiveStarterKit(player: Player)
 	local data = self:Get(player)
-	-- инструменты сразу в хотбар
-	data.hotbar[1] = { id = "building_plan", amount = 1 }
-	data.hotbar[2] = { id = "hammer", amount = 1 }
-	data.hotbar[3] = { id = "spear", amount = 1 }
-	data.hotbar[4] = { id = "rock", amount = 1 }
+	-- clear
+	data.bag = emptyBag()
+	data.hotbar = emptyHotbar()
 	data.equippedHotbarIndex = 1
-	-- ресурсы в сумку
-	self:Add(player, "wood", 2000)
-	self:Add(player, "stone", 1000)
-	self:Add(player, "metal_frag", 500)
+
+	local hb = 1
+	for _, entry in ItemsConfig.StarterKit do
+		local to = entry.to or "bag"
+		if to == "hotbar" and hb <= ItemsConfig.HotbarSize then
+			data.hotbar[hb] = { id = entry.id, amount = entry.amount }
+			hb += 1
+		else
+			self:Add(player, entry.id, entry.amount, true)
+		end
+	end
+	-- Add already syncs; ensure equip
+	data.equippedHotbarIndex = 1
 	self:Sync(player)
 	print("[Inventory] Starter kit given to", player.Name)
 end
@@ -219,7 +263,6 @@ function InventoryService:Sync(player: Player)
 	local remote = ReplicatedStorage:FindFirstChild("Remotes")
 		and ReplicatedStorage.Remotes:FindFirstChild("InventorySync")
 	if remote and remote:IsA("RemoteEvent") then
-		-- сериализуем без дыр
 		local bag = {}
 		local hotbar = {}
 		for i = 1, ItemsConfig.BagSize do
@@ -259,7 +302,7 @@ function InventoryService:Init()
 		end)
 	end
 
-	print("[InventoryService] Ready")
+	print("[InventoryService] Ready v0.3")
 end
 
 return InventoryService

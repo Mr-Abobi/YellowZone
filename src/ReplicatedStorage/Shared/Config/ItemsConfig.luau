@@ -1,6 +1,7 @@
 --!strict
 --[[
 	ItemsConfig — стаки, имена, категории, стартовый набор.
+	v0.3: furnace, workbench, crate в bag; deployables.
 ]]
 
 local ItemsConfig = {}
@@ -29,16 +30,31 @@ ItemsConfig.Items = {
 	door_wood = { id = "door_wood", displayName = "Деревянная дверь", stack = 5, category = "Deployable" },
 	door_metal = { id = "door_metal", displayName = "Металлическая дверь", stack = 5, category = "Deployable" },
 	tool_cupboard = { id = "tool_cupboard", displayName = "Шкаф инструментов", stack = 1, category = "Deployable" },
+
+	-- v0.3 deployables (крафтятся / выдаются в bag)
+	furnace = { id = "furnace", displayName = "Печь", stack = 3, category = "Deployable", deployPiece = "furnace" },
+	workbench_1 = { id = "workbench_1", displayName = "Верстак 1 lvl", stack = 2, category = "Deployable", deployPiece = "workbench_1" },
+	workbench_2 = { id = "workbench_2", displayName = "Верстак 2 lvl", stack = 1, category = "Deployable", deployPiece = "workbench_2" },
+	crate = { id = "crate", displayName = "Ящик", stack = 5, category = "Deployable", deployPiece = "crate" },
+	wall_ladder = { id = "wall_ladder", displayName = "Лестница на стену", stack = 10, category = "Deployable", deployPiece = "wall_ladder" },
+	floor_hatch = { id = "floor_hatch", displayName = "Люк / Плита", stack = 10, category = "Deployable", deployPiece = "floor_hatch" },
 }
 
+-- Инструменты / оружие → hotbar; ресурсы и deployables → bag
 ItemsConfig.StarterKit = {
-	{ id = "building_plan", amount = 1 },
-	{ id = "hammer", amount = 1 },
-	{ id = "spear", amount = 1 },
-	{ id = "rock", amount = 1 },
-	{ id = "wood", amount = 2000 },
-	{ id = "stone", amount = 1000 },
-	{ id = "metal_frag", amount = 500 },
+	{ id = "building_plan", amount = 1, to = "hotbar" },
+	{ id = "hammer", amount = 1, to = "hotbar" },
+	{ id = "spear", amount = 1, to = "hotbar" },
+	{ id = "rock", amount = 1, to = "hotbar" },
+	{ id = "wood", amount = 2000, to = "bag" },
+	{ id = "stone", amount = 1000, to = "bag" },
+	{ id = "metal_frag", amount = 500, to = "bag" },
+	-- deployables сразу в сумку (как в Rust крафтят и носят)
+	{ id = "furnace", amount = 1, to = "bag" },
+	{ id = "workbench_1", amount = 1, to = "bag" },
+	{ id = "crate", amount = 2, to = "bag" },
+	{ id = "wall_ladder", amount = 4, to = "bag" },
+	{ id = "floor_hatch", amount = 2, to = "bag" },
 }
 
 ItemsConfig.HotbarSize = 6

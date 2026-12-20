@@ -1,34 +1,49 @@
 --!strict
 --[[
-	InventoryController — UI инвентаря на клавишу I, хотбар 1-6.
+	InventoryController v0.3
+	I — bag (fixed), 1-6 equip (sync to server), drag-drop bag↔hotbar,
+	interact modal for furnace/workbench/crate, deploy from bag.
 ]]
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local StarterGui = game:GetService("StarterGui")
+local CollectionService = game:GetService("CollectionService")
+local Workspace = game:GetService("Workspace")
 
 local ItemsConfig = require(ReplicatedStorage.Shared.Config.ItemsConfig)
+local BuildingConfig = require(ReplicatedStorage.Shared.Config.BuildingConfig)
 
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
+local mouse = player:GetMouse()
+local camera = Workspace.CurrentCamera
 
--- отключаем дефолтный backpack
 pcall(function()
 	StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Backpack, false)
 end)
 
 local invOpen = false
 local data = {
-	bag = {},
-	hotbar = {},
+	bag = {} :: { any },
+	hotbar = {} :: { any },
 	equippedHotbarIndex = 1,
 }
 
 local screenGui: ScreenGui
 local bagFrame: Frame
+local bagGrid: Frame
 local hotbarFrame: Frame
 local equipBind: BindableEvent
+local dragGhost: TextLabel? = nil
+local dragFrom: { container: string, index: number }? = nil
+
+-- Interact modal
+local interactFrame: Frame? = nil
+local currentInteractPieceId: string? = nil
+local storageSlotsData: { any } = {}
+local storageGrid: Frame? = nil
 
 local function ensureBind()
 	local b = ReplicatedStorage:FindFirstChild("EquippedItemChanged")
@@ -40,28 +55,46 @@ local function ensureBind()
 	equipBind = b :: BindableEvent
 end
 
+local function getRemotes()
+	local folder = ReplicatedStorage:FindFirstChild("Remotes")
+	if not folder then return nil end
+	return {
+		Sync = folder:FindFirstChild("InventorySync"),
+		Equip = folder:FindFirstChild("EquipHotbar"),
+		Move = folder:FindFirstChild("MoveSlot"),
+		Interact = folder:FindFirstChild("Interact"),
+		InteractResult = folder:FindFirstChild("InteractResult"),
+		StorageSync = folder:FindFirstChild("StorageSync"),
+		StorageMove = folder:FindFirstChild("StorageMove"),
+	}
+end
+
 local function itemLabel(slot: any): string
 	if not slot then return "" end
 	local def = ItemsConfig.Items[slot.id]
 	local name = def and def.displayName or slot.id
 	if slot.amount > 1 then
-		return name .. " x" .. tostring(slot.amount)
+		return name .. "\nx" .. tostring(slot.amount)
 	end
 	return name
 end
 
-local function refreshUI()
-	if not bagFrame or not hotbarFrame then return end
-
-	for i = 1, ItemsConfig.BagSize do
-		local cell = bagFrame:FindFirstChild("Slot" .. i) :: TextButton?
-		if cell then
-			local slot = data.bag[i]
-			cell.Text = itemLabel(slot)
-			cell.BackgroundColor3 = slot and Color3.fromRGB(50, 55, 65) or Color3.fromRGB(30, 32, 38)
-		end
+local function fireEquip(index: number)
+	data.equippedHotbarIndex = index
+	local rem = getRemotes()
+	if rem and rem.Equip then
+		rem.Equip:FireServer(index)
 	end
+	local slot = data.hotbar[index]
+	local itemId = slot and slot.id or nil
+	if equipBind then
+		equipBind:Fire(itemId)
+	end
+	refreshHotbarOnly()
+end
 
+function refreshHotbarOnly()
+	if not hotbarFrame then return end
 	for i = 1, ItemsConfig.HotbarSize do
 		local cell = hotbarFrame:FindFirstChild("Slot" .. i) :: TextButton?
 		if cell then
@@ -72,6 +105,21 @@ local function refreshUI()
 				or (slot and Color3.fromRGB(50, 55, 65) or Color3.fromRGB(30, 32, 38))
 		end
 	end
+end
+
+local function refreshUI()
+	if not bagGrid or not hotbarFrame then return end
+
+	for i = 1, ItemsConfig.BagSize do
+		local cell = bagGrid:FindFirstChild("Slot" .. i) :: TextButton?
+		if cell then
+			local slot = data.bag[i]
+			cell.Text = itemLabel(slot)
+			cell.BackgroundColor3 = slot and Color3.fromRGB(50, 55, 65) or Color3.fromRGB(30, 32, 38)
+		end
+	end
+
+	refreshHotbarOnly()
 
 	local slot = data.hotbar[data.equippedHotbarIndex or 1]
 	local itemId = slot and slot.id or nil
@@ -80,14 +128,112 @@ local function refreshUI()
 	end
 end
 
+local function makeSlotButton(name: string, parent: Instance, size: number): TextButton
+	local btn = Instance.new("TextButton")
+	btn.Name = name
+	btn.Size = UDim2.fromOffset(size, size)
+	btn.BackgroundColor3 = Color3.fromRGB(30, 32, 38)
+	btn.TextColor3 = Color3.new(1, 1, 1)
+	btn.TextSize = 10
+	btn.Font = Enum.Font.Gotham
+	btn.Text = ""
+	btn.TextWrapped = true
+	btn.AutoButtonColor = true
+	btn.Parent = parent
+	return btn
+end
+
+local function beginDrag(container: string, index: number, btn: TextButton)
+	local list = if container == "hotbar" then data.hotbar elseif container == "storage" then storageSlotsData else data.bag
+	local slot = list[index]
+	if not slot then return end
+	dragFrom = { container = container, index = index }
+	if dragGhost then
+		dragGhost:Destroy()
+	end
+	dragGhost = Instance.new("TextLabel")
+	dragGhost.Size = UDim2.fromOffset(56, 56)
+	dragGhost.BackgroundColor3 = Color3.fromRGB(60, 90, 120)
+	dragGhost.BackgroundTransparency = 0.2
+	dragGhost.TextColor3 = Color3.new(1, 1, 1)
+	dragGhost.TextSize = 10
+	dragGhost.Font = Enum.Font.Gotham
+	dragGhost.Text = itemLabel(slot)
+	dragGhost.TextWrapped = true
+	dragGhost.ZIndex = 50
+	dragGhost.Parent = screenGui
+end
+
+local function endDrag(toContainer: string, toIndex: number)
+	if not dragFrom then return end
+	if dragGhost then
+		dragGhost:Destroy()
+		dragGhost = nil
+	end
+	local from = dragFrom
+	dragFrom = nil
+	if from.container == toContainer and from.index == toIndex then
+		return
+	end
+
+	local rem = getRemotes()
+	if from.container == "storage" or toContainer == "storage" then
+		if rem and rem.StorageMove and currentInteractPieceId then
+			rem.StorageMove:FireServer(currentInteractPieceId, from.container, from.index, toContainer, toIndex)
+		end
+	else
+		if rem and rem.Move then
+			rem.Move:FireServer(from.container, from.index, toContainer, toIndex)
+		end
+	end
+end
+
+local function cancelDrag()
+	dragFrom = nil
+	if dragGhost then
+		dragGhost:Destroy()
+		dragGhost = nil
+	end
+end
+
+local function wireSlot(btn: TextButton, container: string, index: number)
+	btn.MouseButton1Down:Connect(function()
+		beginDrag(container, index, btn)
+	end)
+	btn.MouseButton1Up:Connect(function()
+		if dragFrom then
+			endDrag(container, index)
+		end
+	end)
+	-- double-click deployables in bag → deploy mode
+	btn.MouseButton2Click:Connect(function()
+		if container ~= "bag" then return end
+		local slot = data.bag[index]
+		if not slot then return end
+		local def = ItemsConfig.Items[slot.id]
+		if def and def.deployPiece then
+			local rb = ReplicatedStorage:FindFirstChild("RequestDeploy")
+			if rb then
+				rb:Fire(slot.id)
+			end
+			-- close inv while placing
+			if invOpen then
+				invOpen = false
+				if bagFrame then bagFrame.Visible = false end
+			end
+		end
+	end)
+end
+
 local function buildUI()
 	screenGui = Instance.new("ScreenGui")
 	screenGui.Name = "YellowZoneInventory"
 	screenGui.ResetOnSpawn = false
 	screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	screenGui.DisplayOrder = 10
 	screenGui.Parent = playerGui
 
-	-- Hotbar always visible
+	-- Hotbar
 	hotbarFrame = Instance.new("Frame")
 	hotbarFrame.Name = "Hotbar"
 	hotbarFrame.AnchorPoint = Vector2.new(0.5, 1)
@@ -106,69 +252,168 @@ local function buildUI()
 	layout.Parent = hotbarFrame
 
 	for i = 1, ItemsConfig.HotbarSize do
-		local btn = Instance.new("TextButton")
-		btn.Name = "Slot" .. i
-		btn.Size = UDim2.fromOffset(60, 60)
-		btn.BackgroundColor3 = Color3.fromRGB(30, 32, 38)
-		btn.TextColor3 = Color3.new(1, 1, 1)
+		local btn = makeSlotButton("Slot" .. i, hotbarFrame, 60)
 		btn.TextSize = 11
-		btn.Font = Enum.Font.Gotham
 		btn.Text = tostring(i)
-		btn.Parent = hotbarFrame
 		local idx = i
 		btn.MouseButton1Click:Connect(function()
-			data.equippedHotbarIndex = idx
-			refreshUI()
-			local remote = ReplicatedStorage:FindFirstChild("Remotes")
-				and ReplicatedStorage.Remotes:FindFirstChild("EquipHotbar")
-			if remote then
-				remote:FireServer(idx)
+			if not dragFrom then
+				fireEquip(idx)
 			end
 		end)
+		wireSlot(btn, "hotbar", idx)
 	end
 
-	-- Bag (toggle I)
+	-- Bag
 	bagFrame = Instance.new("Frame")
 	bagFrame.Name = "Bag"
 	bagFrame.AnchorPoint = Vector2.new(0.5, 0.5)
-	bagFrame.Position = UDim2.fromScale(0.5, 0.45)
-	bagFrame.Size = UDim2.fromOffset(420, 320)
+	bagFrame.Position = UDim2.fromScale(0.5, 0.42)
+	bagFrame.Size = UDim2.fromOffset(440, 340)
 	bagFrame.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
-	bagFrame.BackgroundTransparency = 0.1
+	bagFrame.BackgroundTransparency = 0.08
 	bagFrame.BorderSizePixel = 0
 	bagFrame.Visible = false
 	bagFrame.Parent = screenGui
 
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 8)
+	corner.Parent = bagFrame
+
 	local title = Instance.new("TextLabel")
-	title.Size = UDim2.new(1, 0, 0, 28)
+	title.Size = UDim2.new(1, -40, 0, 28)
+	title.Position = UDim2.fromOffset(12, 6)
 	title.BackgroundTransparency = 1
-	title.Text = "Инвентарь  [I]"
+	title.Text = "Инвентарь  [I]  ·  ПКМ по deployable = поставить"
 	title.TextColor3 = Color3.new(1, 1, 1)
 	title.Font = Enum.Font.GothamBold
-	title.TextSize = 16
+	title.TextSize = 14
+	title.TextXAlignment = Enum.TextXAlignment.Left
 	title.Parent = bagFrame
 
-	local grid = Instance.new("Frame")
-	grid.Name = "Grid"
-	grid.Position = UDim2.fromOffset(10, 36)
-	grid.Size = UDim2.new(1, -20, 1, -46)
-	grid.BackgroundTransparency = 1
-	grid.Parent = bagFrame
+	local closeBtn = Instance.new("TextButton")
+	closeBtn.Size = UDim2.fromOffset(28, 28)
+	closeBtn.Position = UDim2.new(1, -32, 0, 4)
+	closeBtn.BackgroundColor3 = Color3.fromRGB(120, 50, 50)
+	closeBtn.Text = "X"
+	closeBtn.TextColor3 = Color3.new(1, 1, 1)
+	closeBtn.Font = Enum.Font.GothamBold
+	closeBtn.TextSize = 14
+	closeBtn.Parent = bagFrame
+	closeBtn.MouseButton1Click:Connect(function()
+		invOpen = false
+		bagFrame.Visible = false
+	end)
+
+	bagGrid = Instance.new("Frame")
+	bagGrid.Name = "Grid"
+	bagGrid.Position = UDim2.fromOffset(12, 40)
+	bagGrid.Size = UDim2.new(1, -24, 1, -52)
+	bagGrid.BackgroundTransparency = 1
+	bagGrid.Parent = bagFrame
 
 	local gridLayout = Instance.new("UIGridLayout")
 	gridLayout.CellSize = UDim2.fromOffset(64, 64)
 	gridLayout.CellPadding = UDim2.fromOffset(4, 4)
-	gridLayout.Parent = grid
+	gridLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	gridLayout.Parent = bagGrid
 
 	for i = 1, ItemsConfig.BagSize do
-		local btn = Instance.new("TextButton")
-		btn.Name = "Slot" .. i
-		btn.BackgroundColor3 = Color3.fromRGB(30, 32, 38)
-		btn.TextColor3 = Color3.new(1, 1, 1)
-		btn.TextSize = 10
-		btn.Font = Enum.Font.Gotham
-		btn.Text = ""
-		btn.Parent = grid
+		local btn = makeSlotButton("Slot" .. i, bagGrid, 64)
+		btn.LayoutOrder = i
+		wireSlot(btn, "bag", i)
+	end
+end
+
+local function closeInteract()
+	if interactFrame then
+		interactFrame:Destroy()
+		interactFrame = nil
+	end
+	currentInteractPieceId = nil
+	storageSlotsData = {}
+	storageGrid = nil
+end
+
+local function openInteractUI(payload: any)
+	closeInteract()
+	currentInteractPieceId = payload.pieceId
+	storageSlotsData = payload.storage or {}
+
+	interactFrame = Instance.new("Frame")
+	interactFrame.Name = "InteractModal"
+	interactFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+	interactFrame.Position = UDim2.fromScale(0.5, 0.5)
+	interactFrame.Size = UDim2.fromOffset(360, if payload.storageSlots then 320 else 140)
+	interactFrame.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
+	interactFrame.BorderSizePixel = 0
+	interactFrame.Parent = screenGui
+
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, 8)
+	c.Parent = interactFrame
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -40, 0, 32)
+	title.Position = UDim2.fromOffset(12, 8)
+	title.BackgroundTransparency = 1
+	title.Text = payload.title or "Объект"
+	title.TextColor3 = Color3.new(1, 1, 1)
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 18
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.Parent = interactFrame
+
+	local xbtn = Instance.new("TextButton")
+	xbtn.Size = UDim2.fromOffset(28, 28)
+	xbtn.Position = UDim2.new(1, -36, 0, 8)
+	xbtn.BackgroundColor3 = Color3.fromRGB(140, 50, 50)
+	xbtn.Text = "X"
+	xbtn.TextColor3 = Color3.new(1, 1, 1)
+	xbtn.Font = Enum.Font.GothamBold
+	xbtn.Parent = interactFrame
+	xbtn.MouseButton1Click:Connect(closeInteract)
+
+	local info = Instance.new("TextLabel")
+	info.Size = UDim2.new(1, -24, 0, 40)
+	info.Position = UDim2.fromOffset(12, 44)
+	info.BackgroundTransparency = 1
+	info.TextColor3 = Color3.fromRGB(200, 200, 200)
+	info.Font = Enum.Font.Gotham
+	info.TextSize = 14
+	info.TextXAlignment = Enum.TextXAlignment.Left
+	info.TextYAlignment = Enum.TextYAlignment.Top
+	info.TextWrapped = true
+	if payload.workbenchLevel then
+		info.Text = "Это верстак " .. tostring(payload.workbenchLevel) .. " lvl\n(крафт позже)"
+	elseif payload.kind == "furnace" then
+		info.Text = "Это печь\n(плавка позже — пока хранилище)"
+	elseif payload.kind == "crate" then
+		info.Text = "Это ящик\nПеретаскивай предметы drag-and-drop"
+	else
+		info.Text = "Это " .. tostring(payload.title)
+	end
+	info.Parent = interactFrame
+
+	if payload.storageSlots and payload.storageSlots > 0 then
+		storageGrid = Instance.new("Frame")
+		storageGrid.Name = "StorageGrid"
+		storageGrid.Position = UDim2.fromOffset(12, 100)
+		storageGrid.Size = UDim2.new(1, -24, 1, -112)
+		storageGrid.BackgroundTransparency = 1
+		storageGrid.Parent = interactFrame
+
+		local gl = Instance.new("UIGridLayout")
+		gl.CellSize = UDim2.fromOffset(56, 56)
+		gl.CellPadding = UDim2.fromOffset(4, 4)
+		gl.Parent = storageGrid
+
+		for i = 1, payload.storageSlots do
+			local btn = makeSlotButton("S" .. i, storageGrid, 56)
+			btn.LayoutOrder = i
+			btn.Text = itemLabel(storageSlotsData[i])
+			wireSlot(btn, "storage", i)
+		end
 	end
 end
 
@@ -177,6 +422,7 @@ local function toggleBag()
 	if bagFrame then
 		bagFrame.Visible = invOpen
 	end
+	print("[Inventory] bag visible=", invOpen)
 end
 
 local function onSync(payload: any)
@@ -185,6 +431,30 @@ local function onSync(payload: any)
 	data.hotbar = payload.hotbar or {}
 	data.equippedHotbarIndex = payload.equippedHotbarIndex or 1
 	refreshUI()
+end
+
+local function tryInteract()
+	local unitRay = camera:ScreenPointToRay(mouse.X, mouse.Y)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { player.Character }
+	local result = Workspace:Raycast(unitRay.Origin, unitRay.Direction * BuildingConfig.Rules.InteractDistance, params)
+	if not result then return end
+	local model = result.Instance:FindFirstAncestorOfClass("Model")
+	if not model or not CollectionService:HasTag(model, "Interactable") then
+		-- also check BuildingPiece with attribute
+		if model and model:GetAttribute("Interactable") == true then
+			-- ok
+		else
+			return
+		end
+	end
+	local id = model:GetAttribute("PieceId")
+	if typeof(id) ~= "string" then return end
+	local rem = getRemotes()
+	if rem and rem.Interact then
+		rem.Interact:FireServer(id)
+	end
 end
 
 -- Init
@@ -196,17 +466,50 @@ UserInputService.InputBegan:Connect(function(input, processed)
 	if input.KeyCode == Enum.KeyCode.I then
 		toggleBag()
 	elseif input.KeyCode == Enum.KeyCode.One then
-		data.equippedHotbarIndex = 1; refreshUI()
+		fireEquip(1)
 	elseif input.KeyCode == Enum.KeyCode.Two then
-		data.equippedHotbarIndex = 2; refreshUI()
+		fireEquip(2)
 	elseif input.KeyCode == Enum.KeyCode.Three then
-		data.equippedHotbarIndex = 3; refreshUI()
+		fireEquip(3)
 	elseif input.KeyCode == Enum.KeyCode.Four then
-		data.equippedHotbarIndex = 4; refreshUI()
+		fireEquip(4)
 	elseif input.KeyCode == Enum.KeyCode.Five then
-		data.equippedHotbarIndex = 5; refreshUI()
+		fireEquip(5)
 	elseif input.KeyCode == Enum.KeyCode.Six then
-		data.equippedHotbarIndex = 6; refreshUI()
+		fireEquip(6)
+	elseif input.KeyCode == Enum.KeyCode.E then
+		-- interact (don't steal from build rotate — only when not build)
+		-- BuildingController handles Q/E in build mode; E here is interact when not processed... 
+		-- both listen. Building only rotates if buildMode. We try interact always;
+		-- if looking at interactable it opens. Fine.
+		tryInteract()
+	elseif input.KeyCode == Enum.KeyCode.Escape then
+		closeInteract()
+		if invOpen then
+			invOpen = false
+			if bagFrame then bagFrame.Visible = false end
+		end
+	end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+	if dragGhost and input.UserInputType == Enum.UserInputType.MouseMovement then
+		local loc = UserInputService:GetMouseLocation()
+		dragGhost.Position = UDim2.fromOffset(loc.X + 8, loc.Y + 8)
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		-- if released outside slots, cancel
+		if dragFrom and dragGhost then
+			task.defer(function()
+				-- slots handle MouseButton1Up; if still dragging after frame, cancel
+				if dragFrom then
+					cancelDrag()
+				end
+			end)
+		end
 	end
 end)
 
@@ -217,7 +520,29 @@ task.spawn(function()
 		if sync then
 			sync.OnClientEvent:Connect(onSync)
 		end
+		local ir = folder:WaitForChild("InteractResult", 10)
+		if ir then
+			ir.OnClientEvent:Connect(function(payload)
+				if typeof(payload) == "table" then
+					openInteractUI(payload)
+				end
+			end)
+		end
+		local ss = folder:FindFirstChild("StorageSync")
+		if ss then
+			ss.OnClientEvent:Connect(function(pieceId, slots)
+				if pieceId == currentInteractPieceId and storageGrid then
+					storageSlotsData = slots or {}
+					for i = 1, #storageSlotsData + 8 do
+						local btn = storageGrid:FindFirstChild("S" .. i) :: TextButton?
+						if btn then
+							btn.Text = itemLabel(storageSlotsData[i])
+						end
+					end
+				end
+			end)
+		end
 	end
 end)
 
-print("[InventoryController] Ready — I open bag | 1-6 equip hotbar")
+print("[InventoryController] Ready v0.3 — I bag | 1-6 equip(server) | DnD | E interact | RMB deploy")

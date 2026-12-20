@@ -1,7 +1,7 @@
 --!strict
 --[[
-	BuildingService — стройка Rust-style: place / upgrade / demolish / doors / TC.
-	Ресурсы списываются через InventoryService.
+	BuildingService v0.3 — place / upgrade / demolish / edge-snap walls / stairs /
+	deployables (furnace, workbench, crate) + storage state.
 ]]
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -17,10 +17,13 @@ BuildingService.__index = BuildingService
 local pieces: { [string]: any } = {}
 local locks: { [string]: any } = {}
 local toolCupboards: { [string]: any } = {}
+-- storage for crates / furnaces: pieceId -> { slots }
+local storages: { [string]: { { id: string, amount: number }? } } = {}
 
 local TAG_PIECE = "BuildingPiece"
 local TAG_TC = "ToolCupboard"
 local TAG_DOOR = "BuildingDoor"
+local TAG_INTERACT = "Interactable"
 
 local InventoryServiceRef: any = nil
 
@@ -43,7 +46,7 @@ local function takeCost(player: Player, cost: { [string]: number }): boolean
 	if InventoryServiceRef then
 		return InventoryServiceRef:TakeCost(player, cost)
 	end
-	return true -- fallback без инвентаря
+	return true
 end
 
 local function refundPartial(player: Player, cost: { [string]: number }, mult: number)
@@ -91,19 +94,24 @@ function BuildingService:CanSupport(pieceId: string, cframe: CFrame): (boolean, 
 		return true, nil
 	end
 	if def.requiresSupport then
-		if next(pieces) == nil then
-			-- первая стена без фундамента — разрешим для теста, но лучше foundation
-			if pieceId == "foundation" then
-				return true, nil
-			end
-		end
 		for _, p in pieces do
-			if (p.cframe.Position - cframe.Position).Magnitude < BuildingConfig.Rules.CellSize * 1.25 then
+			if (p.cframe.Position - cframe.Position).Magnitude < BuildingConfig.Rules.CellSize * 1.4 then
 				return true, nil
 			end
 		end
 		if pieceId == "foundation" then
 			return true, nil
+		end
+		-- wall_ladder needs a wall nearby
+		if pieceId == "wall_ladder" then
+			for _, p in pieces do
+				if p.pieceId == "wall" or p.pieceId == "wall_doorway" or p.pieceId == "wall_window" then
+					if (p.cframe.Position - cframe.Position).Magnitude < BuildingConfig.Rules.CellSize * 0.8 then
+						return true, nil
+					end
+				end
+			end
+			return false, "Wall ladder needs a wall"
 		end
 		return false, "No support nearby (place foundation first)"
 	end
@@ -118,6 +126,62 @@ local GRADE_COLORS = {
 	Armored = Color3.fromRGB(70, 70, 80),
 }
 
+local DEPLOY_COLORS = {
+	furnace = Color3.fromRGB(90, 70, 55),
+	workbench_1 = Color3.fromRGB(100, 75, 45),
+	workbench_2 = Color3.fromRGB(80, 85, 95),
+	crate = Color3.fromRGB(130, 95, 55),
+	wall_ladder = Color3.fromRGB(140, 110, 70),
+	floor_hatch = Color3.fromRGB(100, 80, 50),
+}
+
+local function buildStairsVisual(model: Model, cframe: CFrame, color: Color3)
+	-- 4 ступени вместо куба
+	local steps = 4
+	local totalH = BuildingConfig.Rules.CellSize
+	local stepH = totalH / steps
+	local depth = BuildingConfig.Rules.CellSize * 0.55
+	local width = BuildingConfig.Rules.CellSize * 0.9
+	local stepDepth = depth / steps
+	for i = 1, steps do
+		local p = Instance.new("Part")
+		p.Name = "Step" .. i
+		p.Size = Vector3.new(width, stepH * 0.95, stepDepth * 0.95)
+		local y = (i - 0.5) * stepH
+		local z = depth / 2 - (i - 0.5) * stepDepth
+		p.CFrame = cframe * CFrame.new(0, y - totalH / 2, z - depth / 2 + stepDepth / 2)
+		p.Anchored = true
+		p.Color = color
+		p.Material = Enum.Material.Wood
+		p.Parent = model
+		if i == 1 then
+			model.PrimaryPart = p
+		end
+	end
+end
+
+local function buildWallLadderVisual(model: Model, cframe: CFrame, color: Color3)
+	local rails = Instance.new("Part")
+	rails.Name = "Rails"
+	rails.Size = Vector3.new(2, BuildingConfig.Rules.CellSize * 0.95, 0.25)
+	rails.CFrame = cframe
+	rails.Anchored = true
+	rails.Color = color
+	rails.Material = Enum.Material.Wood
+	rails.Parent = model
+	model.PrimaryPart = rails
+	for i = 1, 5 do
+		local rung = Instance.new("Part")
+		rung.Name = "Rung" .. i
+		rung.Size = Vector3.new(1.6, 0.2, 0.35)
+		local t = (i - 0.5) / 5
+		rung.CFrame = cframe * CFrame.new(0, (t - 0.5) * BuildingConfig.Rules.CellSize * 0.9, 0.2)
+		rung.Anchored = true
+		rung.Color = color
+		rung.Parent = model
+	end
+end
+
 function BuildingService:PlacePiece(player: Player, pieceId: string, cframe: CFrame, softSideOutward: boolean?): (boolean, string?)
 	local def = BuildingConfig.Pieces[pieceId]
 	if not def then
@@ -128,7 +192,7 @@ function BuildingService:PlacePiece(player: Player, pieceId: string, cframe: CFr
 	if not pos then
 		return false, "No character"
 	end
-	if (pos - cframe.Position).Magnitude > BuildingConfig.Rules.MaxBuildDistance + 10 then
+	if (pos - cframe.Position).Magnitude > BuildingConfig.Rules.MaxBuildDistance + 14 then
 		return false, "Too far"
 	end
 
@@ -162,6 +226,10 @@ function BuildingService:PlacePiece(player: Player, pieceId: string, cframe: CFr
 		softSideOutward = softSideOutward or false,
 		lockId = nil,
 		placeCost = cost,
+		interactable = def.interactable == true,
+		storageSlots = def.storageSlots,
+		workbenchLevel = def.workbenchLevel,
+		interactText = def.interactText,
 	}
 	pieces[id] = state
 
@@ -174,34 +242,84 @@ function BuildingService:PlacePiece(player: Player, pieceId: string, cframe: CFr
 	model:SetAttribute("MaxHP", hp)
 	model:SetAttribute("OwnerUserId", player.UserId)
 	model:SetAttribute("SoftSideOutward", state.softSideOutward)
+	if def.interactable then
+		model:SetAttribute("Interactable", true)
+		model:SetAttribute("InteractText", def.interactText or def.displayName)
+		if def.workbenchLevel then
+			model:SetAttribute("WorkbenchLevel", def.workbenchLevel)
+		end
+		if def.storageSlots then
+			model:SetAttribute("StorageSlots", def.storageSlots)
+			storages[id] = table.create(def.storageSlots)
+		end
+	end
+	if def.climbable then
+		model:SetAttribute("Climbable", true)
+	end
 
-	local part = Instance.new("Part")
-	part.Name = "Primary"
-	part.Size = def.size
-	part.CFrame = cframe
-	part.Anchored = true
-	part.TopSurface = Enum.SurfaceType.Smooth
-	part.BottomSurface = Enum.SurfaceType.Smooth
-	part.Color = GRADE_COLORS[grade] or GRADE_COLORS.Twig
-	part.Parent = model
-	model.PrimaryPart = part
+	local color = DEPLOY_COLORS[pieceId] or GRADE_COLORS[grade] or GRADE_COLORS.Twig
 
-	-- Billboard HP (для теста)
-	local bb = Instance.new("BillboardGui")
-	bb.Name = "HPGui"
-	bb.Size = UDim2.fromOffset(80, 20)
-	bb.StudsOffset = Vector3.new(0, def.size.Y / 2 + 1, 0)
-	bb.AlwaysOnTop = true
-	bb.Parent = part
-	local label = Instance.new("TextLabel")
-	label.Size = UDim2.fromScale(1, 1)
-	label.BackgroundTransparency = 1
-	label.TextColor3 = Color3.new(1, 1, 1)
-	label.TextStrokeTransparency = 0.5
-	label.Font = Enum.Font.GothamBold
-	label.TextSize = 12
-	label.Text = string.format("%s %d/%d", grade, hp, hp)
-	label.Parent = bb
+	if def.visual == "stairs" then
+		buildStairsVisual(model, cframe, color)
+	elseif pieceId == "wall_ladder" then
+		buildWallLadderVisual(model, cframe, color)
+	else
+		local part = Instance.new("Part")
+		part.Name = "Primary"
+		part.Size = def.size
+		part.CFrame = cframe
+		part.Anchored = true
+		part.TopSurface = Enum.SurfaceType.Smooth
+		part.BottomSurface = Enum.SurfaceType.Smooth
+		part.Color = color
+		if def.kind == "Furnace" then
+			part.Material = Enum.Material.Brick
+		elseif def.kind == "Workbench" or def.kind == "Crate" then
+			part.Material = Enum.Material.Wood
+		else
+			part.Material = Enum.Material.WoodPlanks
+		end
+		part.Parent = model
+		model.PrimaryPart = part
+
+		-- doorway hole (simple): thinner middle strip via second part opacity? keep solid for now
+		if pieceId == "wall_doorway" then
+			part.Transparency = 0.15
+			local frame = Instance.new("Part")
+			frame.Name = "DoorFrameHint"
+			frame.Size = Vector3.new(4, 8, 1.6)
+			frame.CFrame = cframe
+			frame.Anchored = true
+			frame.CanCollide = false
+			frame.Transparency = 0.6
+			frame.Color = Color3.fromRGB(40, 40, 40)
+			frame.Parent = model
+		end
+	end
+
+	-- Billboard HP
+	local primary = model.PrimaryPart
+	if primary then
+		local bb = Instance.new("BillboardGui")
+		bb.Name = "HPGui"
+		bb.Size = UDim2.fromOffset(100, 22)
+		bb.StudsOffset = Vector3.new(0, (def.size and def.size.Y or 4) / 2 + 1.2, 0)
+		bb.AlwaysOnTop = true
+		bb.Parent = primary
+		local label = Instance.new("TextLabel")
+		label.Size = UDim2.fromScale(1, 1)
+		label.BackgroundTransparency = 1
+		label.TextColor3 = Color3.new(1, 1, 1)
+		label.TextStrokeTransparency = 0.5
+		label.Font = Enum.Font.GothamBold
+		label.TextSize = 12
+		if def.interactable then
+			label.Text = string.format("%s | %d/%d", def.interactText or def.displayName, hp, hp)
+		else
+			label.Text = string.format("%s %d/%d", grade, hp, hp)
+		end
+		label.Parent = bb
+	end
 
 	CollectionService:AddTag(model, TAG_PIECE)
 	if def.kind == "Door" then
@@ -219,6 +337,9 @@ function BuildingService:PlacePiece(player: Player, pieceId: string, cframe: CFr
 			cframe = cframe,
 		}
 		model:SetAttribute("TCId", id)
+	end
+	if def.interactable then
+		CollectionService:AddTag(model, TAG_INTERACT)
 	end
 
 	local folder = workspace:FindFirstChild("Buildings")
@@ -240,6 +361,13 @@ function BuildingService:UpgradePiece(player: Player, pieceInstanceId: string): 
 	end
 	if not self:HasPrivilege(player, state.cframe.Position) then
 		return false, "No privilege"
+	end
+	-- deployables don't grade-upgrade
+	local def = BuildingConfig.Pieces[state.pieceId]
+	if def and (def.interactable or def.grade) then
+		if def.interactable and not BuildingConfig.Grades[state.grade] then
+			return false, "Cannot upgrade deployable"
+		end
 	end
 
 	local nextGrade = BuildingConfig.NextGrade(state.grade)
@@ -280,7 +408,6 @@ function BuildingService:UpgradePiece(player: Player, pieceInstanceId: string): 
 	return true, nextGrade
 end
 
--- Демонтаж молотком: ~50% ресурсов, только свой / с privilege
 function BuildingService:DemolishPiece(player: Player, pieceInstanceId: string): (boolean, string?)
 	local state = pieces[pieceInstanceId]
 	if not state then
@@ -300,6 +427,7 @@ function BuildingService:DemolishPiece(player: Player, pieceInstanceId: string):
 		end
 	end
 	pieces[pieceInstanceId] = nil
+	storages[pieceInstanceId] = nil
 	if toolCupboards[pieceInstanceId] then
 		toolCupboards[pieceInstanceId] = nil
 	end
@@ -356,13 +484,15 @@ function BuildingService:DamagePiece(pieceInstanceId: string, damage: number): b
 				if bb then
 					local label = bb:FindFirstChildWhichIsA("TextLabel")
 					if label then
-						label.Text = string.format("%s %d/%d", state.grade, state.hp, state.maxHp)
+						local prefix = state.interactText or state.grade
+						label.Text = string.format("%s %d/%d", prefix, state.hp, state.maxHp)
 					end
 				end
 			end
 			if state.hp <= 0 then
 				model:Destroy()
 				pieces[pieceInstanceId] = nil
+				storages[pieceInstanceId] = nil
 			end
 			return true
 		end
@@ -370,8 +500,18 @@ function BuildingService:DamagePiece(pieceInstanceId: string, damage: number): b
 	return true
 end
 
-function BuildingService:GetPieceIdFromModel(model: Instance): string?
-	return model:GetAttribute("PieceId")
+function BuildingService:GetPieceState(pieceInstanceId: string): any?
+	return pieces[pieceInstanceId]
+end
+
+function BuildingService:GetStorage(pieceInstanceId: string): { { id: string, amount: number }? }?
+	return storages[pieceInstanceId]
+end
+
+function BuildingService:SetStorageSlot(pieceInstanceId: string, index: number, slot: { id: string, amount: number }?)
+	local st = storages[pieceInstanceId]
+	if not st then return end
+	st[index] = slot
 end
 
 function BuildingService:Init()
@@ -381,7 +521,7 @@ function BuildingService:Init()
 		folder.Name = "Buildings"
 		folder.Parent = workspace
 	end
-	print("[BuildingService] Ready (Rust-style tiers, doors, locks, TC, demolish)")
+	print("[BuildingService] Ready v0.3 (edge-snap, stairs, deployables, storage)")
 end
 
 return BuildingService

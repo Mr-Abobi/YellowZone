@@ -1,6 +1,6 @@
 --!strict
 --[[
-	CombatService — простое melee (копьё) по BuildingPiece и (позже) игрокам.
+	CombatService — melee (копьё) по BuildingPiece.
 ]]
 
 local Players = game:GetService("Players")
@@ -38,17 +38,22 @@ function CombatService:MeleeAttack(player: Player, targetPieceId: string?): (boo
 		return false, "No character"
 	end
 
-	-- если клиент передал pieceId — проверяем дистанцию
 	if targetPieceId and BuildingServiceRef then
+		local state = BuildingServiceRef:GetPieceState(targetPieceId)
+		if state then
+			local d = (state.cframe.Position - hrp.Position).Magnitude
+			if d > range + 4 then
+				return false, "Too far"
+			end
+		end
 		local ok = BuildingServiceRef:DamagePiece(targetPieceId, damage)
 		if ok then
-			print(string.format("[Combat] %s spear hit piece %s for %d", player.Name, targetPieceId, damage))
+			print(string.format("[Combat] %s spear hit piece %s for %d", player.Name, targetPieceId:sub(1, 8), damage))
 			return true, nil
 		end
 		return false, "Piece gone"
 	end
 
-	-- fallback: ищем ближайший BuildingPiece в range
 	local closestId: string? = nil
 	local closestDist = range
 	for _, model in CollectionService:GetTagged("BuildingPiece") do
@@ -63,7 +68,7 @@ function CombatService:MeleeAttack(player: Player, targetPieceId: string?): (boo
 	end
 	if closestId and BuildingServiceRef then
 		BuildingServiceRef:DamagePiece(closestId, damage)
-		print(string.format("[Combat] %s spear hit nearby piece %s for %d", player.Name, closestId, damage))
+		print(string.format("[Combat] %s spear hit nearby piece %s for %d", player.Name, closestId:sub(1, 8), damage))
 		return true, nil
 	end
 	return false, "No target"

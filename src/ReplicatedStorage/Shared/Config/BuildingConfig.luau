@@ -1,26 +1,18 @@
 --!strict
 --[[
 	BuildingConfig — тиры, HP, стоимости, куски построек как в Rust.
-	
-	Rust reference (упрощённо под Roblox):
-	- Ставим всегда Twig → апгрейд Hammer'ом
-	- Тиры: Twig → Wood → Stone → Metal (Sheet Metal) → Armored
-	- Soft side / Hard side
-	- Двери только в Doorway
-	- Замки: Key (дерево) и Code (металл)
-	- Tool Cupboard даёт privilege в радиусе
+	v0.3: edge-snap для стен, stairs visual, wall_ladder / floor_hatch, deployables.
 ]]
 
 local BuildingConfig = {}
 
 export type Grade = "Twig" | "Wood" | "Stone" | "Metal" | "Armored"
 
--- ===================== GRADES (как Rust HP) =====================
 BuildingConfig.Grades = {
 	Twig = {
 		hp = 10,
-		upgradeCost = {}, -- ставится за wood при place
-		placeCost = { wood = 50 }, -- пример для стены
+		upgradeCost = {},
+		placeCost = { wood = 50 },
 		order = 0,
 	},
 	Wood = {
@@ -33,22 +25,20 @@ BuildingConfig.Grades = {
 		upgradeCost = { stone = 300 },
 		order = 2,
 	},
-	Metal = { -- Sheet Metal
+	Metal = {
 		hp = 1000,
 		upgradeCost = { metal_frag = 200 },
 		order = 3,
 	},
 	Armored = {
 		hp = 2000,
-		upgradeCost = { metal_frag = 25 }, -- в Rust HQM; у нас упрощённо metal_frag
+		upgradeCost = { metal_frag = 25 },
 		order = 4,
 	},
 } :: { [Grade]: { hp: number, upgradeCost: { [string]: number }, placeCost: { [string]: number }?, order: number } }
 
 BuildingConfig.GradeOrder = { "Twig", "Wood", "Stone", "Metal", "Armored" }
 
--- ===================== PIECES =====================
--- size в studs. 1 «клетка» Rust ~3m → у нас 12 studs (удобно для Roblox)
 local CELL = 12
 
 BuildingConfig.Pieces = {
@@ -59,19 +49,19 @@ BuildingConfig.Pieces = {
 		size = Vector3.new(CELL, 2, CELL),
 		requiresSupport = false,
 		canPlaceOnGround = true,
-		sockets = { "Socket_N", "Socket_E", "Socket_S", "Socket_W", "Socket_Up" },
 		placeCostTwig = { wood = 50 },
+		snapMode = "center", -- центр клетки
 	},
 	wall = {
 		id = "wall",
 		kind = "Wall",
 		displayName = "Стена",
 		size = Vector3.new(CELL, CELL, 1.5),
-		requiresSupport = true, -- edge фундамента / другой стены
+		requiresSupport = true,
 		canPlaceOnGround = false,
-		sockets = { "Socket_Top", "Socket_Bottom", "Socket_L", "Socket_R" },
 		placeCostTwig = { wood = 50 },
 		hasSoftSide = true,
+		snapMode = "edge", -- на ребре клетки
 	},
 	wall_doorway = {
 		id = "wall_doorway",
@@ -80,9 +70,9 @@ BuildingConfig.Pieces = {
 		size = Vector3.new(CELL, CELL, 1.5),
 		requiresSupport = true,
 		canPlaceOnGround = false,
-		sockets = { "Socket_Top", "Socket_Bottom", "Socket_Door" },
 		placeCostTwig = { wood = 35 },
 		hasSoftSide = true,
+		snapMode = "edge",
 	},
 	wall_window = {
 		id = "wall_window",
@@ -91,29 +81,55 @@ BuildingConfig.Pieces = {
 		size = Vector3.new(CELL, CELL, 1.5),
 		requiresSupport = true,
 		canPlaceOnGround = false,
-		sockets = { "Socket_Top", "Socket_Bottom" },
 		placeCostTwig = { wood = 35 },
 		hasSoftSide = true,
+		snapMode = "edge",
 	},
 	floor = {
 		id = "floor",
 		kind = "Floor",
 		displayName = "Пол / Потолок",
 		size = Vector3.new(CELL, 0.5, CELL),
-		requiresSupport = true, -- верх стены
+		requiresSupport = true,
 		canPlaceOnGround = false,
-		sockets = { "Socket_N", "Socket_E", "Socket_S", "Socket_W", "Socket_Up", "Socket_Down" },
 		placeCostTwig = { wood = 25 },
+		snapMode = "center",
 	},
 	stairs = {
 		id = "stairs",
 		kind = "Stairs",
 		displayName = "Лестница",
-		size = Vector3.new(CELL, CELL, CELL),
+		-- не куб: тонкая «ступенька» по высоте клетки, глубина ~CELL
+		size = Vector3.new(CELL * 0.9, CELL, CELL * 0.55),
 		requiresSupport = true,
 		canPlaceOnGround = false,
-		sockets = { "Socket_Bottom", "Socket_Top" },
 		placeCostTwig = { wood = 50 },
+		snapMode = "center",
+		visual = "stairs", -- сервер соберёт ступени
+	},
+	-- Плита / люк на полу (как ladder hatch / floor frame в Rust) — можно «лезть»
+	floor_hatch = {
+		id = "floor_hatch",
+		kind = "FloorHatch",
+		displayName = "Люк / Плита пола",
+		size = Vector3.new(CELL * 0.9, 0.4, CELL * 0.9),
+		requiresSupport = true,
+		canPlaceOnGround = false,
+		placeCostTwig = { wood = 40 },
+		snapMode = "center",
+		climbable = true,
+	},
+	-- Лестница на стену (как wall ladder в Rust) — посередине стены
+	wall_ladder = {
+		id = "wall_ladder",
+		kind = "WallLadder",
+		displayName = "Лестница на стену",
+		size = Vector3.new(2, CELL * 0.95, 0.6),
+		requiresSupport = true,
+		canPlaceOnGround = false,
+		placeCostTwig = { wood = 30 },
+		snapMode = "wall_face", -- центр грани стены
+		climbable = true,
 	},
 	door_wood = {
 		id = "door_wood",
@@ -122,11 +138,11 @@ BuildingConfig.Pieces = {
 		size = Vector3.new(4, 8, 0.5),
 		requiresSupport = false,
 		canPlaceOnGround = false,
-		requiresFrame = true, -- только в WallDoorway
-		sockets = { "Socket_Hinge" },
-		placeCost = { wood = 300 }, -- ставится сразу не twig
+		requiresFrame = true,
+		placeCost = { wood = 300 },
 		baseHp = 200,
 		grade = "Wood",
+		snapMode = "doorway",
 	},
 	door_metal = {
 		id = "door_metal",
@@ -136,10 +152,10 @@ BuildingConfig.Pieces = {
 		requiresSupport = false,
 		canPlaceOnGround = false,
 		requiresFrame = true,
-		sockets = { "Socket_Hinge" },
 		placeCost = { metal_frag = 150 },
 		baseHp = 250,
 		grade = "Metal",
+		snapMode = "doorway",
 	},
 	tool_cupboard = {
 		id = "tool_cupboard",
@@ -147,11 +163,68 @@ BuildingConfig.Pieces = {
 		displayName = "Шкаф инструментов (TC)",
 		size = Vector3.new(2, 4, 1),
 		requiresSupport = false,
-		canPlaceOnGround = true, -- или на полу
-		sockets = {},
+		canPlaceOnGround = true,
 		placeCost = { wood = 1000 },
-		radius = 48, -- ~4 клетки privilege
+		radius = 48,
 		baseHp = 100,
+		snapMode = "free",
+	},
+	-- Deployables (ставятся из инвентаря, не из build-plan cycle)
+	furnace = {
+		id = "furnace",
+		kind = "Furnace",
+		displayName = "Печь",
+		size = Vector3.new(3, 3.5, 3),
+		requiresSupport = false,
+		canPlaceOnGround = true,
+		placeCost = { stone = 200, wood = 50 },
+		baseHp = 150,
+		snapMode = "free",
+		interactable = true,
+		interactText = "Печь",
+		storageSlots = 6,
+	},
+	workbench_1 = {
+		id = "workbench_1",
+		kind = "Workbench",
+		displayName = "Верстак 1 lvl",
+		size = Vector3.new(3, 2.5, 2),
+		requiresSupport = false,
+		canPlaceOnGround = true,
+		placeCost = { wood = 250, metal_frag = 50 },
+		baseHp = 120,
+		snapMode = "free",
+		interactable = true,
+		interactText = "Верстак 1 lvl",
+		workbenchLevel = 1,
+	},
+	workbench_2 = {
+		id = "workbench_2",
+		kind = "Workbench",
+		displayName = "Верстак 2 lvl",
+		size = Vector3.new(3.5, 2.8, 2.2),
+		requiresSupport = false,
+		canPlaceOnGround = true,
+		placeCost = { wood = 500, metal_frag = 200 },
+		baseHp = 180,
+		snapMode = "free",
+		interactable = true,
+		interactText = "Верстак 2 lvl",
+		workbenchLevel = 2,
+	},
+	crate = {
+		id = "crate",
+		kind = "Crate",
+		displayName = "Ящик",
+		size = Vector3.new(2.5, 2, 2.5),
+		requiresSupport = false,
+		canPlaceOnGround = true,
+		placeCost = { wood = 100 },
+		baseHp = 80,
+		snapMode = "free",
+		interactable = true,
+		interactText = "Ящик",
+		storageSlots = 12,
 	},
 	lock_key = {
 		id = "lock_key",
@@ -167,13 +240,11 @@ BuildingConfig.Pieces = {
 	},
 }
 
--- Стоимость апгрейда стены/фундамента/пола одного «блока» (можно масштабировать)
-BuildingConfig.GetUpgradeCost = function(grade: Grade, pieceId: string): { [string]: number }
+BuildingConfig.GetUpgradeCost = function(grade: Grade, _pieceId: string): { [string]: number }
 	local g = BuildingConfig.Grades[grade]
 	if not g then
 		return {}
 	end
-	-- двери имеют свою стоимость, не через grade upgrade
 	return g.upgradeCost
 end
 
@@ -192,17 +263,14 @@ BuildingConfig.NextGrade = function(current: Grade): Grade?
 	return nil
 end
 
--- Правила размещения (сервер проверяет)
 BuildingConfig.Rules = {
-	MaxBuildDistance = 20, -- studs от игрока
+	MaxBuildDistance = 20,
 	SnapAngleDegrees = 90,
 	CellSize = CELL,
-	-- soft side: при постановке стены игрок смотрит → soft side внутрь по умолчанию
 	DefaultSoftSideInward = true,
-	-- TC
 	TCPrivilegeRadius = 48,
-	-- нельзя строить в чужом TC без auth
 	BlockBuildInEnemyTC = true,
+	InteractDistance = 12,
 }
 
 return BuildingConfig
