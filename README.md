@@ -1,57 +1,39 @@
-# YellowZone v0.3 — Edge-snap + Inventory DnD + Deployables
+# YellowZone v0.4
 
-Rust-style building for Roblox.
+Building + inventory + deployables for Roblox.
 
-## Fixes (from v0.2 bugs)
+## Fixes
 
-| Bug | Fix |
-|-----|-----|
-| **F** demolish without hammer | Client + server require **hammer** equipped |
-| Spear does not damage HP | Hotbar **1–6** now sync equip to server (`EquipHotbar`); melee uses server-side equipped item |
-| Walls place in cell center | **Edge-snap**: walls / doorway / window snap to nearest cell edge (like Rust) |
-| Stairs = cube | Stairs built as **4 steps** |
-| **I** inventory empty / broken | Bag slots live under `Grid`; refresh finds them; DisplayOrder fixed |
+- **I** opens inventory (ContextActionService priority bind + ScreenGui DisplayOrder/IgnoreGuiInset)
+- Walls sit on **foundation top** (not half-floating); thickness shifted inward from the edge
+- **Wall ladder** snaps to **both faces** of a wall (inside / outside)
+- **Stairs** = 45° ramp (`WedgePart`) filling the cell
+- **Doorway** = П-frame (two posts + lintel, walkable opening)
+- **Window** = wall with open rectangle
+- **Door** places **into** doorway (one door per frame); looks like a door; **E / LMB** opens
+- Spear damage **2** (Twig 10 HP ≈ 5 hits)
+- Starter resources: **15000 wood / 5000 stone / 2000 metal_frag** + doors in bag
 
-## New in v0.3
+## Build pieces (cycle R)
 
-- **Печь / Верстак 1 / Ящик / Лестница на стену / Люк** — в **сумке** (starter kit)
-- **E** на объект → модалка: «Это печь / Это верстак 1 lvl» + **X**
-- Ящик и печь: **storage** + drag-and-drop с инвентарём
-- **ПКМ** по deployable в сумке → режим постановки (ghost), LMB поставить, Esc отмена
-- `wall_ladder` snap к грани стены; `floor_hatch` — плита в центре клетки
-- Inventory **drag-and-drop** bag ↔ hotbar
+foundation, triangle foundation, wall, half wall, doorway, window, wall frame, floor, triangle floor, stairs (ramp), floor hatch, wall ladder
+
+Deploy from bag (ПКМ): furnace, workbench, crate, doors, TC, ladders, hatches
 
 ## Controls
 
 | Key | Action |
 |-----|--------|
-| **B** | Build mode (plan pieces) |
+| **B** | Build mode |
 | **R** | Cycle piece |
-| **Q / E** | Rotate (in build/deploy) |
-| **E** | Interact with furnace / workbench / crate (when looking at it) |
-| **LMB** | Place / Upgrade (hammer) / Spear attack |
-| **F** | Demolish (**only with hammer**) |
-| **I** | Inventory bag |
-| **1–6** | Equip hotbar (synced to server) |
-| **ПКМ** | On bag deployable → deploy mode |
-| **Esc** | Close modal / cancel deploy / close bag |
-
-## After Play — Output
-
-```
-[BuildingService] Ready v0.3 ...
-[InventoryService] Ready v0.3
-[CombatService] Ready (spear)
-[YellowZone] Server v0.3 started ...
-[BuildingController] v0.3 — ...
-[InventoryController] Ready v0.3 — ...
-[Inventory] Starter kit given to ...
-```
-
-## Starter kit
-
-Hotbar: plan, hammer, spear, rock  
-Bag: wood 2000, stone 1000, metal_frag 500, **furnace**, **workbench_1**, **crate x2**, **wall_ladder x4**, **floor_hatch x2**
+| **Q / E** | Rotate (build/deploy) |
+| **E** | Interact / open door |
+| **LMB** | Place / upgrade (hammer) / spear / toggle door |
+| **F** | Demolish (hammer only) |
+| **I** | Inventory |
+| **1–6** | Equip hotbar |
+| **ПКМ** | Deploy item from bag |
+| **Esc** | Cancel / close |
 
 ## Run
 
@@ -59,4 +41,4 @@ Bag: wood 2000, stone 1000, metal_frag 500, **furnace**, **workbench_1**, **crat
 rojo serve
 ```
 
-Studio → Rojo → Connect → Play
+Studio → Rojo Connect → Play

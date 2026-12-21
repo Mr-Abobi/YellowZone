@@ -1,12 +1,11 @@
 --!strict
 --[[
-	BuildingService v0.3 — place / upgrade / demolish / edge-snap walls / stairs /
-	deployables (furnace, workbench, crate) + storage state.
+	BuildingService v0.4
+	place / upgrade / demolish / doorway П / door / ramp45 / ladder both faces
 ]]
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local CollectionService = game:GetService("CollectionService")
-local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 
 local BuildingConfig = require(ReplicatedStorage.Shared.Config.BuildingConfig)
@@ -17,13 +16,15 @@ BuildingService.__index = BuildingService
 local pieces: { [string]: any } = {}
 local locks: { [string]: any } = {}
 local toolCupboards: { [string]: any } = {}
--- storage for crates / furnaces: pieceId -> { slots }
 local storages: { [string]: { { id: string, amount: number }? } } = {}
+-- doorwayId -> doorPieceId
+local doorwayDoors: { [string]: string } = {}
 
 local TAG_PIECE = "BuildingPiece"
 local TAG_TC = "ToolCupboard"
 local TAG_DOOR = "BuildingDoor"
 local TAG_INTERACT = "Interactable"
+local TAG_DOORWAY = "DoorwayFrame"
 
 local InventoryServiceRef: any = nil
 
@@ -75,45 +76,61 @@ function BuildingService:HasPrivilege(player: Player, position: Vector3): boolea
 	return true
 end
 
+function BuildingService:FindNearestDoorway(cframe: CFrame): (string?, CFrame?)
+	local bestId: string? = nil
+	local bestCf: CFrame? = nil
+	local bestDist = 4.5
+	for id, p in pieces do
+		if p.pieceId == "wall_doorway" then
+			local d = (p.cframe.Position - cframe.Position).Magnitude
+			if d < bestDist then
+				bestDist = d
+				bestId = id
+				bestCf = p.cframe
+			end
+		end
+	end
+	return bestId, bestCf
+end
+
 function BuildingService:CanSupport(pieceId: string, cframe: CFrame): (boolean, string?)
 	local def = BuildingConfig.Pieces[pieceId]
 	if not def then
 		return false, "Unknown piece"
 	end
 	if def.requiresFrame then
-		for _, p in pieces do
-			if p.pieceId == "wall_doorway" then
-				if (p.cframe.Position - cframe.Position).Magnitude < 6 then
-					return true, nil
-				end
-			end
+		local doorwayId = self:FindNearestDoorway(cframe)
+		if not doorwayId then
+			return false, "Door needs a doorway frame"
 		end
-		return false, "Door requires doorway frame"
+		if doorwayDoors[doorwayId] then
+			return false, "Doorway already has a door"
+		end
+		return true, nil
 	end
 	if def.canPlaceOnGround and not def.requiresSupport then
 		return true, nil
 	end
 	if def.requiresSupport then
-		for _, p in pieces do
-			if (p.cframe.Position - cframe.Position).Magnitude < BuildingConfig.Rules.CellSize * 1.4 then
-				return true, nil
-			end
-		end
-		if pieceId == "foundation" then
-			return true, nil
-		end
-		-- wall_ladder needs a wall nearby
 		if pieceId == "wall_ladder" then
 			for _, p in pieces do
-				if p.pieceId == "wall" or p.pieceId == "wall_doorway" or p.pieceId == "wall_window" then
-					if (p.cframe.Position - cframe.Position).Magnitude < BuildingConfig.Rules.CellSize * 0.8 then
+				if p.pieceId == "wall" or p.pieceId == "wall_doorway" or p.pieceId == "wall_window" or p.pieceId == "wall_half" then
+					if (p.cframe.Position - cframe.Position).Magnitude < BuildingConfig.Rules.CellSize * 0.85 then
 						return true, nil
 					end
 				end
 			end
 			return false, "Wall ladder needs a wall"
 		end
-		return false, "No support nearby (place foundation first)"
+		for _, p in pieces do
+			if (p.cframe.Position - cframe.Position).Magnitude < BuildingConfig.Rules.CellSize * 1.5 then
+				return true, nil
+			end
+		end
+		if pieceId == "foundation" or pieceId == "foundation_triangle" then
+			return true, nil
+		end
+		return false, "No support nearby"
 	end
 	return true, nil
 end
@@ -133,53 +150,133 @@ local DEPLOY_COLORS = {
 	crate = Color3.fromRGB(130, 95, 55),
 	wall_ladder = Color3.fromRGB(140, 110, 70),
 	floor_hatch = Color3.fromRGB(100, 80, 50),
+	door_wood = Color3.fromRGB(95, 60, 30),
+	door_metal = Color3.fromRGB(90, 95, 105),
 }
 
-local function buildStairsVisual(model: Model, cframe: CFrame, color: Color3)
-	-- 4 ступени вместо куба
-	local steps = 4
-	local totalH = BuildingConfig.Rules.CellSize
-	local stepH = totalH / steps
-	local depth = BuildingConfig.Rules.CellSize * 0.55
-	local width = BuildingConfig.Rules.CellSize * 0.9
-	local stepDepth = depth / steps
-	for i = 1, steps do
-		local p = Instance.new("Part")
-		p.Name = "Step" .. i
-		p.Size = Vector3.new(width, stepH * 0.95, stepDepth * 0.95)
-		local y = (i - 0.5) * stepH
-		local z = depth / 2 - (i - 0.5) * stepDepth
-		p.CFrame = cframe * CFrame.new(0, y - totalH / 2, z - depth / 2 + stepDepth / 2)
-		p.Anchored = true
-		p.Color = color
-		p.Material = Enum.Material.Wood
-		p.Parent = model
-		if i == 1 then
-			model.PrimaryPart = p
-		end
-	end
+local function part(name: string, size: Vector3, cf: CFrame, color: Color3, material: Enum.Material?, parent: Instance): Part
+	local p = Instance.new("Part")
+	p.Name = name
+	p.Size = size
+	p.CFrame = cf
+	p.Anchored = true
+	p.TopSurface = Enum.SurfaceType.Smooth
+	p.BottomSurface = Enum.SurfaceType.Smooth
+	p.Color = color
+	p.Material = material or Enum.Material.WoodPlanks
+	p.Parent = parent
+	return p
+end
+
+-- П-проём: два столба + верхняя перемычка, центр и низ свободны
+local function buildDoorwayVisual(model: Model, cframe: CFrame, color: Color3)
+	local cell = BuildingConfig.Rules.CellSize
+	local thick = 1.2
+	local openW = 4.4
+	local openH = 8.5
+	local side = (cell - openW) / 2
+	local lintelH = cell - openH
+
+	local left = part("PostL", Vector3.new(side, cell, thick), cframe * CFrame.new(-(openW / 2 + side / 2), 0, 0), color, Enum.Material.WoodPlanks, model)
+	part("PostR", Vector3.new(side, cell, thick), cframe * CFrame.new(openW / 2 + side / 2, 0, 0), color, Enum.Material.WoodPlanks, model)
+	local lintelY = (cell / 2) - lintelH / 2
+	part("Lintel", Vector3.new(openW + 0.05, lintelH, thick), cframe * CFrame.new(0, lintelY, 0), color, Enum.Material.WoodPlanks, model)
+
+	model.PrimaryPart = left
+	local sensor = part("FrameSensor", Vector3.new(cell * 0.95, cell * 0.95, thick * 0.5), cframe, color, Enum.Material.WoodPlanks, model)
+	sensor.Transparency = 1
+	sensor.CanCollide = false
+end
+
+-- Окно: стена с прямоугольным вырезом
+local function buildWindowVisual(model: Model, cframe: CFrame, color: Color3)
+	local cell = BuildingConfig.Rules.CellSize
+	local thick = 1.2
+	local winW, winH = 5, 4
+	local sillH = 3.5
+
+	-- bottom sill band
+	part("Sill", Vector3.new(cell, sillH, thick), cframe * CFrame.new(0, -cell / 2 + sillH / 2, 0), color, Enum.Material.WoodPlanks, model)
+	-- top band
+	local topH = cell - sillH - winH
+	part("Top", Vector3.new(cell, topH, thick), cframe * CFrame.new(0, cell / 2 - topH / 2, 0), color, Enum.Material.WoodPlanks, model)
+	-- left / right of window
+	local sideW = (cell - winW) / 2
+	local midY = -cell / 2 + sillH + winH / 2
+	local left = part("SideL", Vector3.new(sideW, winH, thick), cframe * CFrame.new(-(winW / 2 + sideW / 2), midY, 0), color, Enum.Material.WoodPlanks, model)
+	part("SideR", Vector3.new(sideW, winH, thick), cframe * CFrame.new(winW / 2 + sideW / 2, midY, 0), color, Enum.Material.WoodPlanks, model)
+	model.PrimaryPart = left
+end
+
+-- Рама (пустой каркас)
+local function buildFrameVisual(model: Model, cframe: CFrame, color: Color3)
+	local cell = BuildingConfig.Rules.CellSize
+	local thick = 1.2
+	local beam = 1.0
+	part("Bot", Vector3.new(cell, beam, thick), cframe * CFrame.new(0, -cell / 2 + beam / 2, 0), color, Enum.Material.WoodPlanks, model)
+	part("Top", Vector3.new(cell, beam, thick), cframe * CFrame.new(0, cell / 2 - beam / 2, 0), color, Enum.Material.WoodPlanks, model)
+	local left = part("Left", Vector3.new(beam, cell - beam * 2, thick), cframe * CFrame.new(-cell / 2 + beam / 2, 0, 0), color, Enum.Material.WoodPlanks, model)
+	part("Right", Vector3.new(beam, cell - beam * 2, thick), cframe * CFrame.new(cell / 2 - beam / 2, 0, 0), color, Enum.Material.WoodPlanks, model)
+	model.PrimaryPart = left
+end
+
+-- Дверь: панель + рама + ручка
+local function buildDoorVisual(model: Model, cframe: CFrame, color: Color3, metal: boolean)
+	local mat = if metal then Enum.Material.Metal else Enum.Material.Wood
+	local panel = part("Panel", Vector3.new(4.0, 8.0, 0.28), cframe, color, mat, model)
+	model.PrimaryPart = panel
+	-- frame strips
+	local edge = if metal then Color3.fromRGB(60, 65, 70) else Color3.fromRGB(70, 45, 25)
+	part("FrameL", Vector3.new(0.25, 8.2, 0.4), cframe * CFrame.new(-2.05, 0, 0), edge, mat, model)
+	part("FrameR", Vector3.new(0.25, 8.2, 0.4), cframe * CFrame.new(2.05, 0, 0), edge, mat, model)
+	part("FrameT", Vector3.new(4.3, 0.25, 0.4), cframe * CFrame.new(0, 4.05, 0), edge, mat, model)
+	part("FrameB", Vector3.new(4.3, 0.25, 0.4), cframe * CFrame.new(0, -4.05, 0), edge, mat, model)
+	-- handle
+	local handleCol = if metal then Color3.fromRGB(200, 180, 60) else Color3.fromRGB(40, 40, 40)
+	part("Handle", Vector3.new(0.2, 0.7, 0.55), cframe * CFrame.new(1.4, 0, 0.35), handleCol, Enum.Material.SmoothPlastic, model)
+end
+
+-- 45° пандус на весь cell
+local function buildRampVisual(model: Model, cframe: CFrame, color: Color3)
+	local cell = BuildingConfig.Rules.CellSize
+	local wedge = Instance.new("WedgePart")
+	wedge.Name = "Ramp"
+	wedge.Size = Vector3.new(cell * 0.95, cell, cell * 0.95)
+	-- WedgePart slope faces -Z by default; orient so climb goes along local -Z of placement
+	wedge.CFrame = cframe * CFrame.Angles(0, math.rad(180), 0)
+	wedge.Anchored = true
+	wedge.Color = color
+	wedge.Material = Enum.Material.WoodPlanks
+	wedge.Parent = model
+	model.PrimaryPart = wedge
 end
 
 local function buildWallLadderVisual(model: Model, cframe: CFrame, color: Color3)
-	local rails = Instance.new("Part")
-	rails.Name = "Rails"
-	rails.Size = Vector3.new(2, BuildingConfig.Rules.CellSize * 0.95, 0.25)
-	rails.CFrame = cframe
-	rails.Anchored = true
-	rails.Color = color
-	rails.Material = Enum.Material.Wood
-	rails.Parent = model
+	local cell = BuildingConfig.Rules.CellSize
+	local rails = part("Rails", Vector3.new(2, cell * 0.95, 0.22), cframe, color, Enum.Material.Wood, model)
 	model.PrimaryPart = rails
-	for i = 1, 5 do
-		local rung = Instance.new("Part")
-		rung.Name = "Rung" .. i
-		rung.Size = Vector3.new(1.6, 0.2, 0.35)
-		local t = (i - 0.5) / 5
-		rung.CFrame = cframe * CFrame.new(0, (t - 0.5) * BuildingConfig.Rules.CellSize * 0.9, 0.2)
-		rung.Anchored = true
-		rung.Color = color
-		rung.Parent = model
+	for i = 1, 6 do
+		local t = (i - 0.5) / 6
+		part("Rung" .. i, Vector3.new(1.7, 0.18, 0.32), cframe * CFrame.new(0, (t - 0.5) * cell * 0.9, 0.22), color, Enum.Material.Wood, model)
 	end
+end
+
+local function addHpBillboard(primary: BasePart, text: string, height: number)
+	local bb = Instance.new("BillboardGui")
+	bb.Name = "HPGui"
+	bb.Size = UDim2.fromOffset(110, 22)
+	bb.StudsOffset = Vector3.new(0, height / 2 + 1.2, 0)
+	bb.AlwaysOnTop = true
+	bb.Parent = primary
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.fromScale(1, 1)
+	label.BackgroundTransparency = 1
+	label.TextColor3 = Color3.new(1, 1, 1)
+	label.TextStrokeTransparency = 0.5
+	label.Font = Enum.Font.GothamBold
+	label.TextSize = 12
+	label.Text = text
+	label.Parent = bb
 end
 
 function BuildingService:PlacePiece(player: Player, pieceId: string, cframe: CFrame, softSideOutward: boolean?): (boolean, string?)
@@ -192,12 +289,27 @@ function BuildingService:PlacePiece(player: Player, pieceId: string, cframe: CFr
 	if not pos then
 		return false, "No character"
 	end
-	if (pos - cframe.Position).Magnitude > BuildingConfig.Rules.MaxBuildDistance + 14 then
+	if (pos - cframe.Position).Magnitude > BuildingConfig.Rules.MaxBuildDistance + 16 then
 		return false, "Too far"
 	end
 
 	if not self:HasPrivilege(player, cframe.Position) then
 		return false, "No building privilege (enemy TC)"
+	end
+
+	-- doors snap into doorway frame cframe
+	local parentDoorwayId: string? = nil
+	if def.requiresFrame then
+		local dId, dCf = self:FindNearestDoorway(cframe)
+		if not dId or not dCf then
+			return false, "Door needs a doorway frame"
+		end
+		if doorwayDoors[dId] then
+			return false, "Doorway already has a door"
+		end
+		parentDoorwayId = dId
+		-- place door centered in doorway opening, slightly forward
+		cframe = dCf * CFrame.new(0, -1.5, 0)
 	end
 
 	local okSupport, supportErr = self:CanSupport(pieceId, cframe)
@@ -221,7 +333,6 @@ function BuildingService:PlacePiece(player: Player, pieceId: string, cframe: CFr
 		hp = hp,
 		maxHp = hp,
 		ownerUserId = player.UserId,
-		clanId = nil,
 		cframe = cframe,
 		softSideOutward = softSideOutward or false,
 		lockId = nil,
@@ -230,8 +341,12 @@ function BuildingService:PlacePiece(player: Player, pieceId: string, cframe: CFr
 		storageSlots = def.storageSlots,
 		workbenchLevel = def.workbenchLevel,
 		interactText = def.interactText,
+		parentDoorwayId = parentDoorwayId,
 	}
 	pieces[id] = state
+	if parentDoorwayId then
+		doorwayDoors[parentDoorwayId] = id
+	end
 
 	local model = Instance.new("Model")
 	model.Name = (def.displayName or pieceId) .. "_" .. id:sub(1, 8)
@@ -258,81 +373,55 @@ function BuildingService:PlacePiece(player: Player, pieceId: string, cframe: CFr
 	end
 
 	local color = DEPLOY_COLORS[pieceId] or GRADE_COLORS[grade] or GRADE_COLORS.Twig
+	local visual = def.visual
 
-	if def.visual == "stairs" then
-		buildStairsVisual(model, cframe, color)
+	if visual == "doorway" then
+		buildDoorwayVisual(model, cframe, color)
+		CollectionService:AddTag(model, TAG_DOORWAY)
+	elseif visual == "window" then
+		buildWindowVisual(model, cframe, color)
+	elseif visual == "frame" then
+		buildFrameVisual(model, cframe, color)
+	elseif visual == "door" then
+		buildDoorVisual(model, cframe, color, pieceId == "door_metal")
+		model:SetAttribute("IsOpen", false)
+		CollectionService:AddTag(model, TAG_DOOR)
+	elseif visual == "ramp45" then
+		buildRampVisual(model, cframe, color)
 	elseif pieceId == "wall_ladder" then
 		buildWallLadderVisual(model, cframe, color)
 	else
-		local part = Instance.new("Part")
-		part.Name = "Primary"
-		part.Size = def.size
-		part.CFrame = cframe
-		part.Anchored = true
-		part.TopSurface = Enum.SurfaceType.Smooth
-		part.BottomSurface = Enum.SurfaceType.Smooth
-		part.Color = color
+		local p = part("Primary", def.size, cframe, color, Enum.Material.WoodPlanks, model)
 		if def.kind == "Furnace" then
-			part.Material = Enum.Material.Brick
+			p.Material = Enum.Material.Brick
 		elseif def.kind == "Workbench" or def.kind == "Crate" then
-			part.Material = Enum.Material.Wood
-		else
-			part.Material = Enum.Material.WoodPlanks
+			p.Material = Enum.Material.Wood
+		elseif def.kind == "Foundation" then
+			p.Material = Enum.Material.Concrete
 		end
-		part.Parent = model
-		model.PrimaryPart = part
-
-		-- doorway hole (simple): thinner middle strip via second part opacity? keep solid for now
-		if pieceId == "wall_doorway" then
-			part.Transparency = 0.15
-			local frame = Instance.new("Part")
-			frame.Name = "DoorFrameHint"
-			frame.Size = Vector3.new(4, 8, 1.6)
-			frame.CFrame = cframe
-			frame.Anchored = true
-			frame.CanCollide = false
-			frame.Transparency = 0.6
-			frame.Color = Color3.fromRGB(40, 40, 40)
-			frame.Parent = model
-		end
+		model.PrimaryPart = p
 	end
 
-	-- Billboard HP
 	local primary = model.PrimaryPart
 	if primary then
-		local bb = Instance.new("BillboardGui")
-		bb.Name = "HPGui"
-		bb.Size = UDim2.fromOffset(100, 22)
-		bb.StudsOffset = Vector3.new(0, (def.size and def.size.Y or 4) / 2 + 1.2, 0)
-		bb.AlwaysOnTop = true
-		bb.Parent = primary
-		local label = Instance.new("TextLabel")
-		label.Size = UDim2.fromScale(1, 1)
-		label.BackgroundTransparency = 1
-		label.TextColor3 = Color3.new(1, 1, 1)
-		label.TextStrokeTransparency = 0.5
-		label.Font = Enum.Font.GothamBold
-		label.TextSize = 12
+		local label
 		if def.interactable then
-			label.Text = string.format("%s | %d/%d", def.interactText or def.displayName, hp, hp)
+			label = string.format("%s | %d/%d", def.interactText or def.displayName, hp, hp)
+		elseif def.kind == "Door" then
+			label = string.format("Door %d/%d", hp, hp)
 		else
-			label.Text = string.format("%s %d/%d", grade, hp, hp)
+			label = string.format("%s %d/%d", grade, hp, hp)
 		end
-		label.Parent = bb
+		addHpBillboard(primary, label, def.size and def.size.Y or 8)
 	end
 
 	CollectionService:AddTag(model, TAG_PIECE)
-	if def.kind == "Door" then
-		CollectionService:AddTag(model, TAG_DOOR)
-		model:SetAttribute("IsOpen", false)
-	end
 	if def.kind == "ToolCupboard" then
 		CollectionService:AddTag(model, TAG_TC)
 		toolCupboards[id] = {
 			id = id,
 			ownerUserId = player.UserId,
 			authorized = { [player.UserId] = true },
-			upkeep = {},
 			radius = def.radius or BuildingConfig.Rules.TCPrivilegeRadius,
 			cframe = cframe,
 		}
@@ -362,12 +451,12 @@ function BuildingService:UpgradePiece(player: Player, pieceInstanceId: string): 
 	if not self:HasPrivilege(player, state.cframe.Position) then
 		return false, "No privilege"
 	end
-	-- deployables don't grade-upgrade
 	local def = BuildingConfig.Pieces[state.pieceId]
-	if def and (def.interactable or def.grade) then
-		if def.interactable and not BuildingConfig.Grades[state.grade] then
-			return false, "Cannot upgrade deployable"
-		end
+	if def and def.interactable then
+		return false, "Cannot upgrade deployable"
+	end
+	if def and def.kind == "Door" then
+		return false, "Cannot upgrade door this way"
 	end
 
 	local nextGrade = BuildingConfig.NextGrade(state.grade)
@@ -391,7 +480,12 @@ function BuildingService:UpgradePiece(player: Player, pieceInstanceId: string): 
 			model:SetAttribute("MaxHP", state.maxHp)
 			local primary = model.PrimaryPart
 			if primary then
-				primary.Color = GRADE_COLORS[nextGrade] or primary.Color
+				local col = GRADE_COLORS[nextGrade]
+				for _, ch in model:GetDescendants() do
+					if ch:IsA("BasePart") and ch.Transparency < 1 then
+						ch.Color = col
+					end
+				end
 				local bb = primary:FindFirstChild("HPGui")
 				if bb then
 					local label = bb:FindFirstChildWhichIsA("TextLabel")
@@ -419,6 +513,24 @@ function BuildingService:DemolishPiece(player: Player, pieceInstanceId: string):
 
 	local cost = state.placeCost or { wood = 50 }
 	refundPartial(player, cost, 0.5)
+
+	if state.parentDoorwayId then
+		doorwayDoors[state.parentDoorwayId] = nil
+	end
+	-- if demolishing doorway that has door, also remove door
+	if state.pieceId == "wall_doorway" and doorwayDoors[pieceInstanceId] then
+		local doorId = doorwayDoors[pieceInstanceId]
+		doorwayDoors[pieceInstanceId] = nil
+		if doorId and pieces[doorId] then
+			for _, model in CollectionService:GetTagged(TAG_PIECE) do
+				if model:GetAttribute("PieceId") == doorId then
+					model:Destroy()
+					break
+				end
+			end
+			pieces[doorId] = nil
+		end
+	end
 
 	for _, model in CollectionService:GetTagged(TAG_PIECE) do
 		if model:GetAttribute("PieceId") == pieceInstanceId then
@@ -457,10 +569,15 @@ function BuildingService:ToggleDoor(player: Player, pieceInstanceId: string): (b
 			model:SetAttribute("IsOpen", not isOpen)
 			local primary = model.PrimaryPart
 			if primary then
+				local angle = BuildingConfig.Rules.DoorOpenAngle
+				-- hinge on left (-X local): swing around left edge
+				local hingeOffset = CFrame.new(-2.1, 0, 0)
 				if not isOpen then
-					primary.CFrame = primary.CFrame * CFrame.Angles(0, math.rad(90), 0)
+					-- open
+					local base = state.cframe
+					model:PivotTo(base * hingeOffset * CFrame.Angles(0, math.rad(angle), 0) * hingeOffset:Inverse())
 				else
-					primary.CFrame = primary.CFrame * CFrame.Angles(0, math.rad(-90), 0)
+					model:PivotTo(state.cframe)
 				end
 			end
 			return true, nil
@@ -485,11 +602,17 @@ function BuildingService:DamagePiece(pieceInstanceId: string, damage: number): b
 					local label = bb:FindFirstChildWhichIsA("TextLabel")
 					if label then
 						local prefix = state.interactText or state.grade
+						if state.pieceId:find("door") then
+							prefix = "Door"
+						end
 						label.Text = string.format("%s %d/%d", prefix, state.hp, state.maxHp)
 					end
 				end
 			end
 			if state.hp <= 0 then
+				if state.parentDoorwayId then
+					doorwayDoors[state.parentDoorwayId] = nil
+				end
 				model:Destroy()
 				pieces[pieceInstanceId] = nil
 				storages[pieceInstanceId] = nil
@@ -521,7 +644,7 @@ function BuildingService:Init()
 		folder.Name = "Buildings"
 		folder.Parent = workspace
 	end
-	print("[BuildingService] Ready v0.3 (edge-snap, stairs, deployables, storage)")
+	print("[BuildingService] Ready v0.4")
 end
 
 return BuildingService

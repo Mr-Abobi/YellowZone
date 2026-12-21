@@ -1,7 +1,6 @@
 --!strict
 --[[
-	BuildingConfig — тиры, HP, стоимости, куски построек как в Rust.
-	v0.3: edge-snap для стен, stairs visual, wall_ladder / floor_hatch, deployables.
+	BuildingConfig v0.4 — grades, costs, piece definitions, snap modes.
 ]]
 
 local BuildingConfig = {}
@@ -9,32 +8,11 @@ local BuildingConfig = {}
 export type Grade = "Twig" | "Wood" | "Stone" | "Metal" | "Armored"
 
 BuildingConfig.Grades = {
-	Twig = {
-		hp = 10,
-		upgradeCost = {},
-		placeCost = { wood = 50 },
-		order = 0,
-	},
-	Wood = {
-		hp = 250,
-		upgradeCost = { wood = 200 },
-		order = 1,
-	},
-	Stone = {
-		hp = 500,
-		upgradeCost = { stone = 300 },
-		order = 2,
-	},
-	Metal = {
-		hp = 1000,
-		upgradeCost = { metal_frag = 200 },
-		order = 3,
-	},
-	Armored = {
-		hp = 2000,
-		upgradeCost = { metal_frag = 25 },
-		order = 4,
-	},
+	Twig = { hp = 10, upgradeCost = {}, placeCost = { wood = 50 }, order = 0 },
+	Wood = { hp = 250, upgradeCost = { wood = 200 }, order = 1 },
+	Stone = { hp = 500, upgradeCost = { stone = 300 }, order = 2 },
+	Metal = { hp = 1000, upgradeCost = { metal_frag = 200 }, order = 3 },
+	Armored = { hp = 2000, upgradeCost = { metal_frag = 25 }, order = 4 },
 } :: { [Grade]: { hp: number, upgradeCost: { [string]: number }, placeCost: { [string]: number }?, order: number } }
 
 BuildingConfig.GradeOrder = { "Twig", "Wood", "Stone", "Metal", "Armored" }
@@ -50,40 +28,76 @@ BuildingConfig.Pieces = {
 		requiresSupport = false,
 		canPlaceOnGround = true,
 		placeCostTwig = { wood = 50 },
-		snapMode = "center", -- центр клетки
+		snapMode = "center",
+	},
+	foundation_triangle = {
+		id = "foundation_triangle",
+		kind = "Foundation",
+		displayName = "Фундамент (треуг.)",
+		size = Vector3.new(CELL, 2, CELL * 0.866),
+		requiresSupport = false,
+		canPlaceOnGround = true,
+		placeCostTwig = { wood = 25 },
+		snapMode = "center",
+		visual = "triangle_foundation",
 	},
 	wall = {
 		id = "wall",
 		kind = "Wall",
 		displayName = "Стена",
-		size = Vector3.new(CELL, CELL, 1.5),
+		size = Vector3.new(CELL, CELL, 1.2),
 		requiresSupport = true,
 		canPlaceOnGround = false,
 		placeCostTwig = { wood = 50 },
 		hasSoftSide = true,
-		snapMode = "edge", -- на ребре клетки
+		snapMode = "edge",
+	},
+	wall_half = {
+		id = "wall_half",
+		kind = "Wall",
+		displayName = "Полустена",
+		size = Vector3.new(CELL, CELL / 2, 1.2),
+		requiresSupport = true,
+		canPlaceOnGround = false,
+		placeCostTwig = { wood = 50 },
+		hasSoftSide = true,
+		snapMode = "edge",
 	},
 	wall_doorway = {
 		id = "wall_doorway",
 		kind = "WallDoorway",
 		displayName = "Дверной проём",
-		size = Vector3.new(CELL, CELL, 1.5),
+		size = Vector3.new(CELL, CELL, 1.2),
 		requiresSupport = true,
 		canPlaceOnGround = false,
 		placeCostTwig = { wood = 35 },
 		hasSoftSide = true,
 		snapMode = "edge",
+		visual = "doorway",
+		acceptsDoor = true,
 	},
 	wall_window = {
 		id = "wall_window",
 		kind = "WallWindow",
-		displayName = "Окно",
-		size = Vector3.new(CELL, CELL, 1.5),
+		displayName = "Оконный проём",
+		size = Vector3.new(CELL, CELL, 1.2),
 		requiresSupport = true,
 		canPlaceOnGround = false,
 		placeCostTwig = { wood = 35 },
 		hasSoftSide = true,
 		snapMode = "edge",
+		visual = "window",
+	},
+	wall_frame = {
+		id = "wall_frame",
+		kind = "WallFrame",
+		displayName = "Рама стены",
+		size = Vector3.new(CELL, CELL, 1.2),
+		requiresSupport = true,
+		canPlaceOnGround = false,
+		placeCostTwig = { wood = 30 },
+		snapMode = "edge",
+		visual = "frame",
 	},
 	floor = {
 		id = "floor",
@@ -95,47 +109,55 @@ BuildingConfig.Pieces = {
 		placeCostTwig = { wood = 25 },
 		snapMode = "center",
 	},
+	floor_triangle = {
+		id = "floor_triangle",
+		kind = "Floor",
+		displayName = "Пол (треуг.)",
+		size = Vector3.new(CELL, 0.5, CELL * 0.866),
+		requiresSupport = true,
+		canPlaceOnGround = false,
+		placeCostTwig = { wood = 13 },
+		snapMode = "center",
+		visual = "triangle_floor",
+	},
 	stairs = {
 		id = "stairs",
 		kind = "Stairs",
-		displayName = "Лестница",
-		-- не куб: тонкая «ступенька» по высоте клетки, глубина ~CELL
-		size = Vector3.new(CELL * 0.9, CELL, CELL * 0.55),
+		displayName = "Лестница / пандус",
+		size = Vector3.new(CELL * 0.95, CELL, CELL * 0.95),
 		requiresSupport = true,
 		canPlaceOnGround = false,
 		placeCostTwig = { wood = 50 },
 		snapMode = "center",
-		visual = "stairs", -- сервер соберёт ступени
+		visual = "ramp45",
 	},
-	-- Плита / люк на полу (как ladder hatch / floor frame в Rust) — можно «лезть»
 	floor_hatch = {
 		id = "floor_hatch",
 		kind = "FloorHatch",
-		displayName = "Люк / Плита пола",
-		size = Vector3.new(CELL * 0.9, 0.4, CELL * 0.9),
+		displayName = "Люк / Плита",
+		size = Vector3.new(CELL * 0.85, 0.35, CELL * 0.85),
 		requiresSupport = true,
 		canPlaceOnGround = false,
 		placeCostTwig = { wood = 40 },
 		snapMode = "center",
 		climbable = true,
 	},
-	-- Лестница на стену (как wall ladder в Rust) — посередине стены
 	wall_ladder = {
 		id = "wall_ladder",
 		kind = "WallLadder",
 		displayName = "Лестница на стену",
-		size = Vector3.new(2, CELL * 0.95, 0.6),
+		size = Vector3.new(2, CELL * 0.95, 0.55),
 		requiresSupport = true,
 		canPlaceOnGround = false,
 		placeCostTwig = { wood = 30 },
-		snapMode = "wall_face", -- центр грани стены
+		snapMode = "wall_face",
 		climbable = true,
 	},
 	door_wood = {
 		id = "door_wood",
 		kind = "Door",
 		displayName = "Деревянная дверь",
-		size = Vector3.new(4, 8, 0.5),
+		size = Vector3.new(4.2, 8.2, 0.35),
 		requiresSupport = false,
 		canPlaceOnGround = false,
 		requiresFrame = true,
@@ -143,12 +165,13 @@ BuildingConfig.Pieces = {
 		baseHp = 200,
 		grade = "Wood",
 		snapMode = "doorway",
+		visual = "door",
 	},
 	door_metal = {
 		id = "door_metal",
 		kind = "Door",
 		displayName = "Металлическая дверь",
-		size = Vector3.new(4, 8, 0.5),
+		size = Vector3.new(4.2, 8.2, 0.35),
 		requiresSupport = false,
 		canPlaceOnGround = false,
 		requiresFrame = true,
@@ -156,6 +179,7 @@ BuildingConfig.Pieces = {
 		baseHp = 250,
 		grade = "Metal",
 		snapMode = "doorway",
+		visual = "door",
 	},
 	tool_cupboard = {
 		id = "tool_cupboard",
@@ -169,7 +193,6 @@ BuildingConfig.Pieces = {
 		baseHp = 100,
 		snapMode = "free",
 	},
-	-- Deployables (ставятся из инвентаря, не из build-plan cycle)
 	furnace = {
 		id = "furnace",
 		kind = "Furnace",
@@ -226,26 +249,11 @@ BuildingConfig.Pieces = {
 		interactText = "Ящик",
 		storageSlots = 12,
 	},
-	lock_key = {
-		id = "lock_key",
-		kind = "LockKey",
-		displayName = "Замок с ключом",
-		placeCost = { wood = 75 },
-	},
-	lock_code = {
-		id = "lock_code",
-		kind = "LockCode",
-		displayName = "Кодовый замок",
-		placeCost = { metal_frag = 100 },
-	},
 }
 
 BuildingConfig.GetUpgradeCost = function(grade: Grade, _pieceId: string): { [string]: number }
 	local g = BuildingConfig.Grades[grade]
-	if not g then
-		return {}
-	end
-	return g.upgradeCost
+	return (g and g.upgradeCost) or {}
 end
 
 BuildingConfig.GetHpForGrade = function(grade: Grade): number
@@ -264,13 +272,14 @@ BuildingConfig.NextGrade = function(current: Grade): Grade?
 end
 
 BuildingConfig.Rules = {
-	MaxBuildDistance = 20,
+	MaxBuildDistance = 22,
 	SnapAngleDegrees = 90,
 	CellSize = CELL,
 	DefaultSoftSideInward = true,
 	TCPrivilegeRadius = 48,
 	BlockBuildInEnemyTC = true,
 	InteractDistance = 12,
+	DoorOpenAngle = 95,
 }
 
 return BuildingConfig

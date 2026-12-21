@@ -1,11 +1,10 @@
 --!strict
 --[[
-	Серверный bootstrap v0.3: Remotes + сервисы.
+	Server bootstrap v0.4
 ]]
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Players = game:GetService("Players")
-local CollectionService = game:GetService("CollectionService")
 
 local remotes = ReplicatedStorage:FindFirstChild("Remotes")
 if not remotes then
@@ -36,6 +35,7 @@ local InteractResult = ensureRemote("InteractResult")
 local StorageSync = ensureRemote("StorageSync")
 local StorageMove = ensureRemote("StorageMove")
 local DeployItem = ensureRemote("DeployItem")
+local ToggleDoor = ensureRemote("ToggleDoor")
 
 local BuildingService = require(script.BuildingService)
 local ResourceService = require(script.ResourceService)
@@ -63,14 +63,13 @@ end
 
 PlacePiece.OnServerEvent:Connect(function(player: Player, pieceId: any, cframe: any, softSide: any)
 	if typeof(pieceId) ~= "string" or typeof(cframe) ~= "CFrame" then return end
-	if not canAct(player, 0.15) then return end
+	if not canAct(player, 0.12) then return end
 	local ok, err = BuildingService:PlacePiece(player, pieceId, cframe, softSide == true)
 	if not ok then
 		warn("[Place]", player.Name, err)
 	end
 end)
 
--- Deploy from bag item (furnace/workbench/crate/ladder)
 DeployItem.OnServerEvent:Connect(function(player: Player, itemId: any, cframe: any)
 	if typeof(itemId) ~= "string" or typeof(cframe) ~= "CFrame" then return end
 	if not canAct(player, 0.2) then return end
@@ -81,28 +80,22 @@ DeployItem.OnServerEvent:Connect(function(player: Player, itemId: any, cframe: a
 		return
 	end
 	if InventoryService:Count(player, itemId) < 1 then
-		warn("[Deploy] no item in inv")
+		warn("[Deploy] no item")
 		return
 	end
-	-- consume 1 then place (PlacePiece takes placeCost resources — for deployables we already "own" the item)
-	-- For v0.3: item represents the built object → place without resource cost, just remove item
 	if not InventoryService:Remove(player, itemId, 1) then
 		return
 	end
-	-- temporarily skip cost by placing with a zero-cost override path:
-	-- PlacePiece always takes cost. Workaround: Add cost back if take fails after remove...
-	-- Better: place with free flag. Patch: give resources equal to cost then place.
 	local BuildingConfig = require(ReplicatedStorage.Shared.Config.BuildingConfig)
 	local pieceDef = BuildingConfig.Pieces[def.deployPiece]
 	local cost = pieceDef and (pieceDef.placeCost or pieceDef.placeCostTwig) or {}
+	-- refund cost resources temporarily so PlacePiece cost check passes for owned deployable
 	for rid, amt in cost do
 		InventoryService:Add(player, rid, amt, true)
 	end
 	local ok, err = BuildingService:PlacePiece(player, def.deployPiece, cframe, false)
 	if not ok then
-		-- refund item
 		InventoryService:Add(player, itemId, 1, true)
-		-- remove the temp resources if place failed before take... PlacePiece takes them
 		warn("[Deploy]", player.Name, err)
 	end
 end)
@@ -110,9 +103,8 @@ end)
 UpgradePiece.OnServerEvent:Connect(function(player: Player, pieceInstanceId: any)
 	if typeof(pieceInstanceId) ~= "string" then return end
 	if not canAct(player, 0.2) then return end
-	local eq = InventoryService:GetEquippedItemId(player)
-	if eq ~= "hammer" then
-		warn("[Upgrade] need hammer equipped, got", eq)
+	if InventoryService:GetEquippedItemId(player) ~= "hammer" then
+		warn("[Upgrade] need hammer")
 		return
 	end
 	local ok, err = BuildingService:UpgradePiece(player, pieceInstanceId)
@@ -124,10 +116,8 @@ end)
 DemolishPiece.OnServerEvent:Connect(function(player: Player, pieceInstanceId: any)
 	if typeof(pieceInstanceId) ~= "string" then return end
 	if not canAct(player, 0.25) then return end
-	-- FIX: только с молотком
-	local eq = InventoryService:GetEquippedItemId(player)
-	if eq ~= "hammer" then
-		warn("[Demolish] need hammer equipped, got", eq)
+	if InventoryService:GetEquippedItemId(player) ~= "hammer" then
+		warn("[Demolish] need hammer")
 		return
 	end
 	local ok, err = BuildingService:DemolishPiece(player, pieceInstanceId)
@@ -139,10 +129,7 @@ end)
 MeleeAttack.OnServerEvent:Connect(function(player: Player, pieceInstanceId: any)
 	if not canAct(player, 0.35) then return end
 	local id = if typeof(pieceInstanceId) == "string" then pieceInstanceId else nil
-	local ok, err = CombatService:MeleeAttack(player, id)
-	if not ok and err then
-		-- print miss reason once in a while
-	end
+	CombatService:MeleeAttack(player, id)
 end)
 
 EquipHotbar.OnServerEvent:Connect(function(player: Player, index: any)
@@ -157,18 +144,33 @@ MoveSlot.OnServerEvent:Connect(function(player: Player, fromC: any, fromI: any, 
 	InventoryService:MoveSlot(player, fromC, fromI, toC, toI)
 end)
 
--- Interact: open furnace / workbench / crate menu
+ToggleDoor.OnServerEvent:Connect(function(player: Player, pieceInstanceId: any)
+	if typeof(pieceInstanceId) ~= "string" then return end
+	if not canAct(player, 0.2) then return end
+	local ok, err = BuildingService:ToggleDoor(player, pieceInstanceId)
+	if not ok then
+		warn("[Door]", player.Name, err)
+	end
+end)
+
 Interact.OnServerEvent:Connect(function(player: Player, pieceInstanceId: any)
 	if typeof(pieceInstanceId) ~= "string" then return end
 	if not canAct(player, 0.2) then return end
 	local state = BuildingService:GetPieceState(pieceInstanceId)
-	if not state or not state.interactable then
+	if not state then return end
+
+	-- doors: toggle instead of modal
+	local def = require(ReplicatedStorage.Shared.Config.BuildingConfig).Pieces[state.pieceId]
+	if def and def.kind == "Door" then
+		BuildingService:ToggleDoor(player, pieceInstanceId)
 		return
 	end
-	local pos = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
-	if not pos then return end
+	if not state.interactable then return end
+
+	local hrp = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+	if not hrp then return end
 	local BuildingConfig = require(ReplicatedStorage.Shared.Config.BuildingConfig)
-	if ((pos :: BasePart).Position - state.cframe.Position).Magnitude > BuildingConfig.Rules.InteractDistance then
+	if ((hrp :: BasePart).Position - state.cframe.Position).Magnitude > BuildingConfig.Rules.InteractDistance then
 		return
 	end
 
@@ -190,8 +192,6 @@ Interact.OnServerEvent:Connect(function(player: Player, pieceInstanceId: any)
 	InteractResult:FireClient(player, payload)
 end)
 
--- Move between player inv and crate/furnace storage
--- from: "bag"|"hotbar"|"storage", to: same; storage needs pieceId
 StorageMove.OnServerEvent:Connect(function(
 	player: Player,
 	pieceInstanceId: any,
@@ -269,4 +269,4 @@ StorageMove.OnServerEvent:Connect(function(
 	StorageSync:FireClient(player, pieceInstanceId, slots)
 end)
 
-print("[YellowZone] Server v0.3 started — edge-snap, inv DnD, furnace/workbench/crate")
+print("[YellowZone] Server v0.4 started")
