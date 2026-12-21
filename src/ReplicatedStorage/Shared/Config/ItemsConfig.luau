@@ -23,7 +23,7 @@ ItemsConfig.Items = {
 	building_plan = { id = "building_plan", displayName = "План строительства", stack = 1, category = "Tool" },
 	hammer = { id = "hammer", displayName = "Молоток", stack = 1, category = "Tool" },
 	-- low damage vs structures: ~5 hits on Twig (10 HP)
-	spear = { id = "spear", displayName = "Копьё", stack = 1, category = "Weapon", damage = 2, range = 8 },
+	spear = { id = "spear", displayName = "Копьё", stack = 1, category = "Weapon", damage = 25, range = 8, durability = 100, durabilityLoss = 2 },
 
 	lock_key = { id = "lock_key", displayName = "Замок с ключом", stack = 10, category = "Deployable" },
 	lock_code = { id = "lock_code", displayName = "Кодовый замок", stack = 10, category = "Deployable" },

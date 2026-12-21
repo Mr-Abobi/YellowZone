@@ -9,6 +9,7 @@ local CollectionService = game:GetService("CollectionService")
 local HttpService = game:GetService("HttpService")
 
 local BuildingConfig = require(ReplicatedStorage.Shared.Config.BuildingConfig)
+local SocketMath = require(ReplicatedStorage.Shared.Building.SocketMath)
 
 local BuildingService = {}
 BuildingService.__index = BuildingService
@@ -76,6 +77,17 @@ function BuildingService:HasPrivilege(player: Player, position: Vector3): boolea
 	return true
 end
 
+
+local occupiedEdges: { [string]: boolean } = {}
+
+function BuildingService:GetPiecesMap(): { [string]: any }
+	return pieces
+end
+
+function BuildingService:GetOccupiedEdges(): { [string]: boolean }
+	return occupiedEdges
+end
+
 function BuildingService:FindNearestDoorway(cframe: CFrame): (string?, CFrame?)
 	local bestId: string? = nil
 	local bestCf: CFrame? = nil
@@ -108,31 +120,26 @@ function BuildingService:CanSupport(pieceId: string, cframe: CFrame): (boolean, 
 		end
 		return true, nil
 	end
-	if def.canPlaceOnGround and not def.requiresSupport then
+	if def.canPlaceOnGround or def.snapMode == "free" or def.kind == "Foundation" then
 		return true, nil
 	end
-	if def.requiresSupport then
-		if pieceId == "wall_ladder" then
-			for _, p in pieces do
-				if p.pieceId == "wall" or p.pieceId == "wall_doorway" or p.pieceId == "wall_window" or p.pieceId == "wall_half" then
-					if (p.cframe.Position - cframe.Position).Magnitude < BuildingConfig.Rules.CellSize * 0.85 then
-						return true, nil
-					end
-				end
-			end
-			return false, "Wall ladder needs a wall"
-		end
-		for _, p in pieces do
-			if (p.cframe.Position - cframe.Position).Magnitude < BuildingConfig.Rules.CellSize * 1.5 then
-				return true, nil
-			end
-		end
-		if pieceId == "foundation" or pieceId == "foundation_triangle" then
+	-- Socket / stability based support
+	local candidates = SocketMath.FindCandidates(pieceId, cframe.Position, pieces, occupiedEdges)
+	local best, ok = SocketMath.PickBest(candidates, cframe.Position, BuildingConfig.Rules.CellSize * 2.5)
+	if best and ok then
+		return true, nil
+	end
+	-- Fallback: any nearby structure within 2 cells (allows floor-to-floor)
+	local cell = BuildingConfig.Rules.CellSize
+	for _, p in pieces do
+		if (p.cframe.Position - cframe.Position).Magnitude < cell * 2.2 then
 			return true, nil
 		end
-		return false, "No support nearby"
 	end
-	return true, nil
+	if next(pieces) == nil and def.kind == "Foundation" then
+		return true, nil
+	end
+	return false, "No socket / support nearby"
 end
 
 local GRADE_COLORS = {
@@ -326,6 +333,20 @@ function BuildingService:PlacePiece(player: Player, pieceId: string, cframe: CFr
 	local grade = def.grade or "Twig"
 	local hp = def.baseHp or BuildingConfig.GetHpForGrade(grade)
 
+	local stability = 1.0
+	-- stability passed via softSideOutward? use attribute from client in future; compute from nearest
+	local candidates = SocketMath.FindCandidates(pieceId, cframe.Position, pieces, occupiedEdges)
+	local best, ok = SocketMath.PickBest(candidates, cframe.Position)
+	if best then
+		stability = best.stability
+		if best.occupiedKey then
+			occupiedEdges[best.occupiedKey] = true
+		end
+	end
+	if not SocketMath.IsPlaceable(stability) and def.kind ~= "Foundation" and def.snapMode ~= "free" then
+		return false, "Stability too low"
+	end
+
 	local state = {
 		id = id,
 		pieceId = pieceId,
@@ -334,6 +355,7 @@ function BuildingService:PlacePiece(player: Player, pieceId: string, cframe: CFr
 		maxHp = hp,
 		ownerUserId = player.UserId,
 		cframe = cframe,
+		stability = stability,
 		softSideOutward = softSideOutward or false,
 		lockId = nil,
 		placeCost = cost,
@@ -356,6 +378,7 @@ function BuildingService:PlacePiece(player: Player, pieceId: string, cframe: CFr
 	model:SetAttribute("HP", hp)
 	model:SetAttribute("MaxHP", hp)
 	model:SetAttribute("OwnerUserId", player.UserId)
+	model:SetAttribute("Stability", math.floor(stability * 100 + 0.5))
 	model:SetAttribute("SoftSideOutward", state.softSideOutward)
 	if def.interactable then
 		model:SetAttribute("Interactable", true)

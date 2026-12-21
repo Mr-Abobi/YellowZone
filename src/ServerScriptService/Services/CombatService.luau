@@ -1,13 +1,13 @@
 --!strict
 --[[
-	CombatService — melee (копьё) по BuildingPiece.
+	CombatService v0.5 — spear with soft/hard side mult + durability.
 ]]
 
-local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local CollectionService = game:GetService("CollectionService")
 
 local ItemsConfig = require(ReplicatedStorage.Shared.Config.ItemsConfig)
+local BuildingConfig = require(ReplicatedStorage.Shared.Config.BuildingConfig)
 
 local CombatService = {}
 CombatService.__index = CombatService
@@ -29,7 +29,7 @@ function CombatService:MeleeAttack(player: Player, targetPieceId: string?): (boo
 		return false, "Equip spear"
 	end
 	local def = ItemsConfig.Items.spear
-	local damage = (def and def.damage) or 25
+	local baseDamage = (def and def.damage) or 25
 	local range = (def and def.range) or 8
 
 	local char = player.Character
@@ -38,20 +38,34 @@ function CombatService:MeleeAttack(player: Player, targetPieceId: string?): (boo
 		return false, "No character"
 	end
 
-	if targetPieceId and BuildingServiceRef then
-		local state = BuildingServiceRef:GetPieceState(targetPieceId)
-		if state then
-			local d = (state.cframe.Position - hrp.Position).Magnitude
-			if d > range + 4 then
-				return false, "Too far"
-			end
+	local function hitPiece(pieceId: string): boolean
+		if not BuildingServiceRef then return false end
+		local state = BuildingServiceRef:GetPieceState(pieceId)
+		if not state then return false end
+		if (state.cframe.Position - hrp.Position).Magnitude > range + 6 then
+			return false
 		end
-		local ok = BuildingServiceRef:DamagePiece(targetPieceId, damage)
-		if ok then
-			print(string.format("[Combat] %s spear hit piece %s for %d", player.Name, targetPieceId:sub(1, 8), damage))
-			return true, nil
+		-- soft side: player facing the soft (LookVector) side of wall
+		local softSide = true
+		local toPlayer = (hrp.Position - state.cframe.Position)
+		local look = state.cframe.LookVector
+		-- if player is more on the -Look side, treat as hard (outer)
+		if toPlayer:Dot(look) < 0 then
+			softSide = false
 		end
-		return false, "Piece gone"
+		local mult = BuildingConfig.GetDamageMult(state.grade or "Twig", softSide)
+		local dmg = math.max(0.5, baseDamage * mult)
+		BuildingServiceRef:DamagePiece(pieceId, dmg)
+		-- durability
+		if InventoryServiceRef.DamageEquipped then
+			InventoryServiceRef:DamageEquipped(player, def.durabilityLoss or 2)
+		end
+		print(string.format("[Combat] %s spear %s dmg=%.1f (%s) grade=%s", player.Name, pieceId:sub(1, 8), dmg, softSide and "soft" or "hard", tostring(state.grade)))
+		return true
+	end
+
+	if targetPieceId and hitPiece(targetPieceId) then
+		return true, nil
 	end
 
 	local closestId: string? = nil
@@ -66,16 +80,14 @@ function CombatService:MeleeAttack(player: Player, targetPieceId: string?): (boo
 			end
 		end
 	end
-	if closestId and BuildingServiceRef then
-		BuildingServiceRef:DamagePiece(closestId, damage)
-		print(string.format("[Combat] %s spear hit nearby piece %s for %d", player.Name, closestId:sub(1, 8), damage))
+	if closestId and hitPiece(closestId) then
 		return true, nil
 	end
 	return false, "No target"
 end
 
 function CombatService:Init()
-	print("[CombatService] Ready (spear)")
+	print("[CombatService] Ready v0.5 (soft/hard spear)")
 end
 
 return CombatService

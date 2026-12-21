@@ -1,8 +1,6 @@
 --!strict
 --[[
-	BuildingController v0.4
-	B build | R cycle | Q/E rotate | LMB place/upgrade/spear | F demolish(hammer)
-	Edge walls sit on foundation top; ladders both faces; doors into doorway
+	BuildingController v0.5 — socket snap + stability ghost (green/red)
 ]]
 
 local Players = game:GetService("Players")
@@ -14,6 +12,7 @@ local Workspace = game:GetService("Workspace")
 
 local BuildingConfig = require(ReplicatedStorage.Shared.Config.BuildingConfig)
 local ItemsConfig = require(ReplicatedStorage.Shared.Config.ItemsConfig)
+local SocketMath = require(ReplicatedStorage.Shared.Building.SocketMath)
 
 local player = Players.LocalPlayer
 local mouse = player:GetMouse()
@@ -23,18 +22,8 @@ local BuildingController = {}
 
 local currentPieceId = "foundation"
 local pieceCycle = {
-	"foundation",
-	"foundation_triangle",
-	"wall",
-	"wall_half",
-	"wall_doorway",
-	"wall_window",
-	"wall_frame",
-	"floor",
-	"floor_triangle",
-	"stairs",
-	"floor_hatch",
-	"wall_ladder",
+	"foundation", "foundation_triangle", "wall", "wall_half", "wall_doorway",
+	"wall_window", "wall_frame", "floor", "floor_triangle", "stairs", "floor_hatch", "wall_ladder",
 }
 local cycleIndex = 1
 local ghost: Part? = nil
@@ -42,8 +31,12 @@ local buildMode = false
 local deployMode = false
 local deployItemId: string? = nil
 local rotationY = 0
-local lastSnapKey: string? = nil
 local equippedItemId: string? = nil
+local lastHit: any = nil
+local canPlace = false
+local stabilityLabel: BillboardGui? = nil
+
+local remotes = nil
 
 local function getRemotes()
 	local folder = ReplicatedStorage:WaitForChild("Remotes", 10)
@@ -58,14 +51,29 @@ local function getRemotes()
 	}
 end
 
-local remotes = nil
-
 local function resolvePieceId(): string
 	if deployMode and deployItemId then
 		local idef = ItemsConfig.Items[deployItemId]
 		return (idef and idef.deployPiece) or deployItemId
 	end
 	return currentPieceId
+end
+
+local function buildClientPiecesMap(): { [string]: any }
+	local map = {}
+	for _, model in CollectionService:GetTagged("BuildingPiece") do
+		local id = model:GetAttribute("PieceId")
+		local ptype = model:GetAttribute("PieceType")
+		if typeof(id) == "string" and typeof(ptype) == "string" then
+			local stab = model:GetAttribute("Stability")
+			map[id] = {
+				pieceId = ptype,
+				cframe = model:GetPivot(),
+				stability = if typeof(stab) == "number" then stab / 100 else 1,
+			}
+		end
+	end
+	return map
 end
 
 local function ensureGhost()
@@ -76,9 +84,7 @@ local function ensureGhost()
 		ghost.Size = def.size
 		return
 	end
-	if ghost then
-		ghost:Destroy()
-	end
+	if ghost then ghost:Destroy() end
 	ghost = Instance.new("Part")
 	ghost.Name = "BuildGhost"
 	ghost.Size = def.size
@@ -89,183 +95,21 @@ local function ensureGhost()
 	ghost.Color = Color3.fromRGB(80, 180, 255)
 	ghost.Material = Enum.Material.ForceField
 	ghost.Parent = workspace
-end
 
-local function foundationTopAt(snapX: number, snapZ: number, cell: number): number?
-	local bestY: number? = nil
-	for _, model in CollectionService:GetTagged("BuildingPiece") do
-		local pt = model:GetAttribute("PieceType")
-		if pt == "foundation" or pt == "foundation_triangle" or pt == "floor" or pt == "floor_triangle" then
-			local prim = model.PrimaryPart
-			if prim then
-				local d = (Vector3.new(prim.Position.X, 0, prim.Position.Z) - Vector3.new(snapX, 0, snapZ)).Magnitude
-				if d < cell * 0.72 then
-					local top = prim.Position.Y + prim.Size.Y / 2
-					if not bestY or top > bestY then
-						bestY = top
-					end
-				end
-			end
-		end
-	end
-	return bestY
-end
-
---[[
-	Walls: center on cell edge, Y = foundation top + halfHeight (fully on floor surface).
-	Thickness sits mostly inward: offset by thickness/2 toward cell center.
-]]
-local function computeSnapCFrame(pieceId: string, hitPos: Vector3, rotY: number): CFrame
-	local cell = BuildingConfig.Rules.CellSize
-	local def = BuildingConfig.Pieces[pieceId]
-	local snapMode = (def and def.snapMode) or "center"
-	local size = def and def.size or Vector3.new(cell, 2, cell)
-
-	local snapX = math.floor(hitPos.X / cell + 0.5) * cell
-	local snapZ = math.floor(hitPos.Z / cell + 0.5) * cell
-
-	local params = RaycastParams.new()
-	params.FilterType = Enum.RaycastFilterType.Exclude
-	params.FilterDescendantsInstances = { ghost, player.Character }
-	local down = Workspace:Raycast(Vector3.new(snapX, hitPos.Y + 80, snapZ), Vector3.new(0, -200, 0), params)
-	local groundY = down and down.Position.Y or hitPos.Y
-
-	local halfY = size.Y / 2
-	local rot = CFrame.Angles(0, math.rad(rotY), 0)
-
-	if snapMode == "edge" then
-		local localX = hitPos.X - snapX
-		local localZ = hitPos.Z - snapZ
-		local thick = size.Z
-		-- wall center on the edge line, thickness mostly inside the cell
-		local edgeDist = cell / 2 - thick / 2
-		local ox, oz = 0, 0
-		local edgeRot = 0
-
-		if math.abs(localX) > math.abs(localZ) then
-			if localX >= 0 then
-				ox = edgeDist
-				edgeRot = 90
-			else
-				ox = -edgeDist
-				edgeRot = 270
-			end
-		else
-			if localZ >= 0 then
-				oz = edgeDist
-				edgeRot = 0
-			else
-				oz = -edgeDist
-				edgeRot = 180
-			end
-		end
-
-		local flip = (math.floor(rotY / 90 + 0.5) % 2) * 180
-		local finalRot = (edgeRot + flip) % 360
-
-		-- Y from foundation/floor top under this cell
-		local top = foundationTopAt(snapX, snapZ, cell)
-		local snapY
-		if top then
-			snapY = top + halfY
-		else
-			snapY = groundY + halfY
-		end
-
-		return CFrame.new(snapX + ox, snapY, snapZ + oz) * CFrame.Angles(0, math.rad(finalRot), 0)
-	elseif snapMode == "wall_face" then
-		-- both faces of nearest wall
-		local bestCf: CFrame? = nil
-		local bestDist = cell * 1.3
-		for _, model in CollectionService:GetTagged("BuildingPiece") do
-			local pt = model:GetAttribute("PieceType")
-			if pt == "wall" or pt == "wall_doorway" or pt == "wall_window" or pt == "wall_half" or pt == "wall_frame" then
-				local prim = model.PrimaryPart
-				if prim then
-					local look = prim.CFrame.LookVector
-					local halfT = prim.Size.Z / 2 + 0.35
-					local candA = prim.Position + look * halfT
-					local candB = prim.Position - look * halfT
-					local dA = (candA - hitPos).Magnitude
-					local dB = (candB - hitPos).Magnitude
-					if dA < bestDist then
-						bestDist = dA
-						bestCf = CFrame.new(candA) * (prim.CFrame - prim.CFrame.Position)
-					end
-					if dB < bestDist then
-						bestDist = dB
-						-- flip to face outward from this side
-						bestCf = CFrame.new(candB) * (prim.CFrame - prim.CFrame.Position) * CFrame.Angles(0, math.rad(180), 0)
-					end
-				end
-			end
-		end
-		if bestCf then
-			return bestCf
-		end
-		return CFrame.new(snapX, groundY + halfY, snapZ) * rot
-	elseif snapMode == "doorway" then
-		-- snap to nearest doorway center
-		local bestCf: CFrame? = nil
-		local bestDist = 6
-		for _, model in CollectionService:GetTagged("BuildingPiece") do
-			if model:GetAttribute("PieceType") == "wall_doorway" then
-				local prim = model.PrimaryPart
-				if prim then
-					-- use model pivot approx
-					local pos = model:GetPivot().Position
-					local d = (pos - hitPos).Magnitude
-					if d < bestDist then
-						bestDist = d
-						bestCf = model:GetPivot() * CFrame.new(0, -1.5, 0)
-					end
-				end
-			end
-		end
-		if bestCf then
-			return bestCf
-		end
-		return CFrame.new(snapX, groundY + halfY, snapZ) * rot
-	elseif snapMode == "free" then
-		local fx = math.floor(hitPos.X / 2 + 0.5) * 2
-		local fz = math.floor(hitPos.Z / 2 + 0.5) * 2
-		local top = foundationTopAt(fx, fz, cell)
-		local fy = (top or groundY) + halfY
-		return CFrame.new(fx, fy, fz) * rot
-	else
-		-- center: foundation / floor / stairs
-		local top = foundationTopAt(snapX, snapZ, cell)
-		local snapY
-		if pieceId == "foundation" or pieceId == "foundation_triangle" then
-			snapY = groundY + halfY
-		elseif top then
-			if pieceId == "floor" or pieceId == "floor_triangle" or pieceId == "floor_hatch" then
-				-- ceiling on top of walls
-				local wallTop: number? = nil
-				for _, model in CollectionService:GetTagged("BuildingPiece") do
-					local pt = model:GetAttribute("PieceType")
-					if pt == "wall" or pt == "wall_doorway" or pt == "wall_window" then
-						local prim = model.PrimaryPart
-						if prim then
-							local d = (Vector3.new(prim.Position.X, 0, prim.Position.Z) - Vector3.new(snapX, 0, snapZ)).Magnitude
-							if d < cell * 0.85 then
-								local t = prim.Position.Y + prim.Size.Y / 2
-								if not wallTop or t > wallTop then
-									wallTop = t
-								end
-							end
-						end
-					end
-				end
-				snapY = (wallTop or top) + halfY
-			else
-				snapY = top + halfY
-			end
-		else
-			snapY = groundY + halfY
-		end
-		return CFrame.new(snapX, snapY, snapZ) * rot
-	end
+	stabilityLabel = Instance.new("BillboardGui")
+	stabilityLabel.Size = UDim2.fromOffset(80, 24)
+	stabilityLabel.StudsOffset = Vector3.new(0, def.size.Y / 2 + 1.5, 0)
+	stabilityLabel.AlwaysOnTop = true
+	stabilityLabel.Parent = ghost
+	local lab = Instance.new("TextLabel")
+	lab.Name = "Stab"
+	lab.Size = UDim2.fromScale(1, 1)
+	lab.BackgroundTransparency = 1
+	lab.TextColor3 = Color3.new(1, 1, 1)
+	lab.Font = Enum.Font.GothamBold
+	lab.TextSize = 14
+	lab.Text = ""
+	lab.Parent = stabilityLabel
 end
 
 local function updateGhost()
@@ -276,25 +120,74 @@ local function updateGhost()
 	local params = RaycastParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
 	params.FilterDescendantsInstances = { ghost, player.Character }
-	local result = Workspace:Raycast(unitRay.Origin, unitRay.Direction * 200, params)
+	local result = Workspace:Raycast(unitRay.Origin, unitRay.Direction * 220, params)
 	local hitPos = result and result.Position or (unitRay.Origin + unitRay.Direction * 40)
 
 	local pieceId = resolvePieceId()
-	local cf = computeSnapCFrame(pieceId, hitPos, rotationY)
-	local key = string.format("%.1f_%.1f_%.1f_%d", cf.X, cf.Y, cf.Z, rotationY)
-	if lastSnapKey == key then
-		ghost.CFrame = cf
-		return
+	local def = BuildingConfig.Pieces[pieceId]
+	local map = buildClientPiecesMap()
+	local candidates = SocketMath.FindCandidates(pieceId, hitPos, map, nil)
+	local best, ok = SocketMath.PickBest(candidates, hitPos)
+
+	-- Ground Y fix for foundations
+	if best and best.socketKind == "ground" then
+		local down = Workspace:Raycast(Vector3.new(best.cframe.X, hitPos.Y + 80, best.cframe.Z), Vector3.new(0, -200, 0), params)
+		local gy = down and down.Position.Y or hitPos.Y
+		local half = def and def.size.Y / 2 or 1
+		best = {
+			cframe = CFrame.new(best.cframe.X, gy + half, best.cframe.Z) * (best.cframe - best.cframe.Position),
+			stability = best.stability,
+			parentId = best.parentId,
+			socketKind = best.socketKind,
+			occupiedKey = best.occupiedKey,
+		}
+		ok = true
 	end
-	lastSnapKey = key
-	ghost.CFrame = cf
+
+	-- Free deploy Y
+	if best and def and def.snapMode == "free" then
+		local down = Workspace:Raycast(Vector3.new(best.cframe.X, hitPos.Y + 80, best.cframe.Z), Vector3.new(0, -200, 0), params)
+		local gy = down and down.Position.Y or hitPos.Y
+		local half = def.size.Y / 2
+		best = {
+			cframe = CFrame.new(best.cframe.X, gy + half, best.cframe.Z) * CFrame.Angles(0, math.rad(rotationY), 0),
+			stability = 1,
+			parentId = nil,
+			socketKind = "ground",
+			occupiedKey = nil,
+		}
+		ok = true
+	end
+
+	if best then
+		local cf = best.cframe
+		if rotationY ~= 0 and best.socketKind ~= "doorway" and best.socketKind ~= "wall_face" then
+			-- allow Q/E flip for walls/floors
+			cf = CFrame.new(cf.Position) * CFrame.Angles(0, math.rad(rotationY), 0) * (cf - cf.Position)
+		end
+		ghost.CFrame = cf
+		canPlace = ok
+		ghost.Color = if ok then Color3.fromRGB(80, 200, 120) else Color3.fromRGB(220, 60, 60)
+		lastHit = best
+		if stabilityLabel then
+			local lab = stabilityLabel:FindFirstChild("Stab") :: TextLabel?
+			if lab then
+				lab.Text = string.format("%d%%", math.floor(best.stability * 100 + 0.5))
+				lab.TextColor3 = if ok then Color3.fromRGB(180, 255, 180) else Color3.fromRGB(255, 120, 120)
+			end
+		end
+	else
+		ghost.CFrame = CFrame.new(hitPos + Vector3.new(0, 2, 0))
+		canPlace = false
+		ghost.Color = Color3.fromRGB(220, 60, 60)
+		lastHit = nil
+	end
 end
 
 function BuildingController:SetBuildMode(enabled: boolean)
 	buildMode = enabled
 	deployMode = false
 	deployItemId = nil
-	lastSnapKey = nil
 	if enabled then
 		ensureGhost()
 	elseif ghost then
@@ -305,56 +198,48 @@ end
 
 function BuildingController:StartDeploy(itemId: string)
 	local idef = ItemsConfig.Items[itemId]
-	if not idef or not idef.deployPiece then
-		warn("[Build] not deployable", itemId)
-		return
-	end
+	if not idef or not idef.deployPiece then return end
 	deployMode = true
 	deployItemId = itemId
 	buildMode = false
-	lastSnapKey = nil
 	currentPieceId = idef.deployPiece
 	ensureGhost()
-	print("[Build] Deploy mode:", itemId)
+	print("[Build] Deploy:", itemId)
 end
 
 function BuildingController:CancelDeploy()
 	deployMode = false
 	deployItemId = nil
-	if ghost then
-		ghost:Destroy()
-		ghost = nil
-	end
+	if ghost then ghost:Destroy() ghost = nil end
 end
 
 function BuildingController:CyclePiece()
 	cycleIndex = cycleIndex % #pieceCycle + 1
 	currentPieceId = pieceCycle[cycleIndex]
-	lastSnapKey = nil
 	ensureGhost()
-	print("[Build] Selected:", currentPieceId, "rot:", rotationY)
+	print("[Build] Selected:", currentPieceId)
 end
 
 function BuildingController:Rotate(dir: number)
 	rotationY = (rotationY + dir * 90) % 360
-	lastSnapKey = nil
-	print("[Build] Rotation:", rotationY)
 end
 
 function BuildingController:TryPlace()
-	if not ghost then return end
+	if not ghost or not canPlace then
+		print("[Build] Cannot place (red / no socket)")
+		return
+	end
 	if not remotes then remotes = getRemotes() end
 	if not remotes then return end
 	if deployMode and deployItemId then
 		if remotes.Deploy then
 			remotes.Deploy:FireServer(deployItemId, ghost.CFrame)
-			print("[Build] Deploy:", deployItemId)
 		end
 		return
 	end
 	if not buildMode then return end
 	remotes.Place:FireServer(currentPieceId, ghost.CFrame, false)
-	print("[Build] Place:", currentPieceId)
+	print("[Build] Place:", currentPieceId, "stab", lastHit and lastHit.stability)
 end
 
 local function getLookedModel(): Model?
@@ -363,7 +248,7 @@ local function getLookedModel(): Model?
 	params.FilterType = Enum.RaycastFilterType.Exclude
 	params.FilterDescendantsInstances = { player.Character }
 	local result = Workspace:Raycast(unitRay.Origin, unitRay.Direction * 30, params)
-	if not result or not result.Instance then return nil end
+	if not result then return nil end
 	local model = result.Instance:FindFirstAncestorOfClass("Model")
 	if model and CollectionService:HasTag(model, "BuildingPiece") then
 		return model
@@ -371,53 +256,8 @@ local function getLookedModel(): Model?
 	return nil
 end
 
-local function getLookedPieceId(): string?
-	local m = getLookedModel()
-	return m and m:GetAttribute("PieceId") or nil
-end
-
-function BuildingController:TryUpgrade()
-	if not remotes then remotes = getRemotes() end
-	if not remotes then return end
-	local id = getLookedPieceId()
-	if id then
-		remotes.Upgrade:FireServer(id)
-	end
-end
-
-function BuildingController:TryDemolish()
-	if equippedItemId ~= "hammer" then
-		print("[Build] Demolish blocked — equip hammer")
-		return
-	end
-	if not remotes then remotes = getRemotes() end
-	if not remotes then return end
-	local id = getLookedPieceId()
-	if id then
-		remotes.Demolish:FireServer(id)
-	end
-end
-
-function BuildingController:TryMelee()
-	if not remotes then remotes = getRemotes() end
-	if not remotes then return end
-	remotes.Melee:FireServer(getLookedPieceId())
-end
-
-function BuildingController:TryToggleDoor()
-	if not remotes then remotes = getRemotes() end
-	if not remotes or not remotes.ToggleDoor then return end
-	local m = getLookedModel()
-	if not m then return end
-	if m:GetAttribute("PieceType") == "door_wood" or m:GetAttribute("PieceType") == "door_metal" then
-		remotes.ToggleDoor:FireServer(m:GetAttribute("PieceId"))
-	end
-end
-
 function BuildingController:Init()
-	task.spawn(function()
-		remotes = getRemotes()
-	end)
+	task.spawn(function() remotes = getRemotes() end)
 
 	local equipBind = ReplicatedStorage:FindFirstChild("EquippedItemChanged")
 	if not equipBind then
@@ -441,35 +281,41 @@ function BuildingController:Init()
 
 	UserInputService.InputBegan:Connect(function(input, processed)
 		if processed then return end
-
 		if input.KeyCode == Enum.KeyCode.B then
 			self:SetBuildMode(not buildMode)
 			print("[Build] Mode:", buildMode)
-		elseif input.KeyCode == Enum.KeyCode.R and (buildMode or deployMode) then
-			if buildMode then
-				self:CyclePiece()
-			end
+		elseif input.KeyCode == Enum.KeyCode.R and buildMode then
+			self:CyclePiece()
 		elseif input.KeyCode == Enum.KeyCode.Q and (buildMode or deployMode) then
 			self:Rotate(-1)
 		elseif input.KeyCode == Enum.KeyCode.E and (buildMode or deployMode) then
 			self:Rotate(1)
 		elseif input.KeyCode == Enum.KeyCode.F then
-			self:TryDemolish()
-		elseif input.KeyCode == Enum.KeyCode.Escape then
-			if deployMode then
-				self:CancelDeploy()
-			elseif buildMode then
-				self:SetBuildMode(false)
+			if equippedItemId == "hammer" then
+				local m = getLookedModel()
+				if m and remotes then
+					remotes.Demolish:FireServer(m:GetAttribute("PieceId"))
+				end
 			end
+		elseif input.KeyCode == Enum.KeyCode.Escape then
+			if deployMode then self:CancelDeploy()
+			elseif buildMode then self:SetBuildMode(false) end
 		elseif input.UserInputType == Enum.UserInputType.MouseButton1 then
 			if buildMode or deployMode then
 				self:TryPlace()
 			elseif equippedItemId == "hammer" then
-				self:TryUpgrade()
+				local m = getLookedModel()
+				if m and remotes then remotes.Upgrade:FireServer(m:GetAttribute("PieceId")) end
 			elseif equippedItemId == "spear" then
-				self:TryMelee()
+				local m = getLookedModel()
+				if remotes then remotes.Melee:FireServer(m and m:GetAttribute("PieceId")) end
 			else
-				self:TryToggleDoor()
+				local m = getLookedModel()
+				if m and (m:GetAttribute("PieceType") == "door_wood" or m:GetAttribute("PieceType") == "door_metal") then
+					if remotes and remotes.ToggleDoor then
+						remotes.ToggleDoor:FireServer(m:GetAttribute("PieceId"))
+					end
+				end
 			end
 		end
 	end)
@@ -478,14 +324,13 @@ function BuildingController:Init()
 	RunService.RenderStepped:Connect(function(dt)
 		if not buildMode and not deployMode then return end
 		acc += dt
-		if acc < 0.03 then return end
+		if acc < 0.04 then return end
 		acc = 0
 		updateGhost()
 	end)
 
-	print("[BuildingController] v0.4 ready")
+	print("[BuildingController] v0.5 sockets+stability")
 end
 
 BuildingController:Init()
-
 return BuildingController
