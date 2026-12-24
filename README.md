@@ -1,31 +1,23 @@
-# YellowZone v0.5 — Sockets + Stability
+# YellowZone v0.6
 
-## Главное
-- **Сокеты**: пол/потолок ставится на верх стены **или** к соседнему полу (floor-to-floor)
-- **Stability %** на ghost (зелёный = ок, красный = нельзя)
-- Инвентарь: **I**, **Tab** или кнопка **«Инвентарь [I]»** справа сверху
-- Промпт **E — взаимодействовать** / **открыть дверь** при наведении
-- Копьё: soft/hard side множители по тиру
-- Двери из сумки (ПКМ) → в дверной проём
+Socket building + Variant G inventory.
 
-## Управление
-| Клавиша | Действие |
-|---------|----------|
-| B | Режим стройки |
-| R | Сменить кусок |
-| Q/E | Поворот (в build) |
-| E | Interact / дверь (вне build) |
-| LMB | Place / upgrade / spear |
-| F | Demolish (hammer) |
-| I / Tab | Инвентарь |
-| ПКМ | Deploy из сумки |
+## Controls
+- **I / Tab** — inventory (Variant G UI)
+- **B** — build mode (ghost green/red, soft/hard markers on walls)
+- **T** — cycle piece type
+- **R / Q / E** — rotate ghost ±90°
+- **LMB** — place / upgrade (hammer) / spear
+- **F** — demolish (hammer equipped)
+- **1–9** — hotbar
+- **E** — interact (furnace, workbench, crate, door)
+- **ПКМ** on deployable in bag — place mode
 
-## Stability
-- Фундамент: 100%
-- Стена на фундаменте: без потерь
-- Пол с стены: ×0.9
-- Пол от пола: ×0.75 за шаг
-- Ниже 7% — не ставится (красный ghost)
-
-## Ресурсы старта
-15000 wood / 5000 stone / 2000 metal_frag + двери, печи, ящики в сумке
+## Fixes in 0.6
+- I key via UserInputService (MouseBehavior unlock while open)
+- Ghost soft (green) / hard (red) side markers
+- Wall-in-wall blocked by socket + center proximity
+- Ladder orientation: both wall faces, rungs outward
+- Inventory UI Variant G: craft / paperdoll+stats / 9×4 grid + 9 hotbar + inspector
+- Drag ghost on high ZIndex layer
+- Hotbar 9 slots, bag 36, starter resources + vest sample

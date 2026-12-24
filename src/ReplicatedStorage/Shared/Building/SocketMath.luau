@@ -224,17 +224,20 @@ function SocketMath.FindCandidates(
 	end
 
 	if kind == "WallLadder" then
+		-- Both faces of the wall; ladder rungs face outward (away from wall core).
+		-- Base visual has rungs offset on +local Z; we orient so +Z points away from wall.
 		for id, p in piecesMap do
 			local pdef = BuildingConfig.Pieces[p.pieceId]
-			if pdef and (pdef.kind == "Wall" or pdef.kind == "WallDoorway" or pdef.kind == "WallWindow") then
+			if pdef and (pdef.kind == "Wall" or pdef.kind == "WallDoorway" or pdef.kind == "WallWindow" or pdef.kind == "WallFrame") then
 				local look = p.cframe.LookVector
-				local halfT = (pdef.size.Z / 2) + 0.35
+				local halfT = (pdef.size.Z / 2) + 0.4
 				for _, side in { 1, -1 } do
-					local pos = p.cframe.Position + look * halfT * side
-					local cf = CFrame.new(pos) * (p.cframe - p.cframe.Position)
-					if side < 0 then
-						cf = cf * CFrame.Angles(0, math.rad(180), 0)
-					end
+					local outward = look * side
+					local pos = p.cframe.Position + outward * halfT
+					-- Face outward: LookVector of ladder points away from wall
+					local cf = CFrame.lookAt(pos, pos + outward, Vector3.yAxis)
+					-- Extra 180 so climb face (rungs on +Z in model) matches outward
+					cf = cf * CFrame.Angles(0, math.rad(180), 0)
 					add({
 						cframe = cf,
 						stability = p.stability or 1,

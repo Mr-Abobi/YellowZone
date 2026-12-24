@@ -1,6 +1,6 @@
 --!strict
 --[[
-	BuildingController v0.5 — socket snap + stability ghost (green/red)
+	BuildingController v0.6 — ghost soft/hard, occupied sockets, R rotate
 ]]
 
 local Players = game:GetService("Players")
@@ -26,7 +26,10 @@ local pieceCycle = {
 	"wall_window", "wall_frame", "floor", "floor_triangle", "stairs", "floor_hatch", "wall_ladder",
 }
 local cycleIndex = 1
-local ghost: Part? = nil
+local ghost: Model? = nil
+local ghostPrimary: Part? = nil
+local softMarker: Part? = nil
+local hardMarker: Part? = nil
 local buildMode = false
 local deployMode = false
 local deployItemId: string? = nil
@@ -76,31 +79,118 @@ local function buildClientPiecesMap(): { [string]: any }
 	return map
 end
 
+-- Reconstruct occupied keys client-side so ghost turns red on already taken sockets
+local function buildOccupiedMap(piecesMap: { [string]: any }): { [string]: boolean }
+	local occ: { [string]: boolean } = {}
+	local CELL = BuildingConfig.Rules.CellSize
+	for id, p in piecesMap do
+		local pdef = BuildingConfig.Pieces[p.pieceId]
+		if pdef then
+			local pos = p.cframe.Position
+			local kind = pdef.kind
+			if kind == "Foundation" then
+				occ[SocketMath.CellKey(Vector3.new(pos.X, 0, pos.Z)) .. "_found"] = true
+			elseif kind == "Floor" then
+				occ[SocketMath.CellKey(Vector3.new(pos.X, pos.Y, pos.Z)) .. "_floor"] = true
+			elseif kind == "Wall" or kind == "WallDoorway" or kind == "WallWindow" or kind == "WallFrame" then
+				local baseY = pos.Y - pdef.size.Y / 2
+				local keyCenter = string.format(
+					"WALL_%d_%d_%d_%d",
+					math.floor(pos.X / 0.5 + 0.5),
+					math.floor(baseY / 0.5 + 0.5),
+					math.floor(pos.Z / 0.5 + 0.5),
+					math.floor(((math.atan2(p.cframe.LookVector.X, p.cframe.LookVector.Z) * 180 / math.pi) % 360) / 90 + 0.5) % 4
+				)
+				occ[keyCenter] = true
+				occ[SocketMath.EdgeKey(Vector3.new(pos.X, 0, pos.Z), "UP", baseY) .. "_wallstack"] = true
+			elseif kind == "Stairs" then
+				occ[SocketMath.CellKey(pos) .. "_stairs"] = true
+			elseif kind == "Door" then
+				if p.parentId then
+					occ[tostring(p.parentId) .. "_door"] = true
+				end
+			elseif kind == "WallLadder" then
+				occ[string.format("LADDER_%d_%d_%d", math.floor(pos.X), math.floor(pos.Y), math.floor(pos.Z))] = true
+			end
+		end
+	end
+	return occ
+end
+
+local function clearGhost()
+	if ghost then
+		ghost:Destroy()
+		ghost = nil
+	end
+	ghostPrimary = nil
+	softMarker = nil
+	hardMarker = nil
+	stabilityLabel = nil
+end
+
 local function ensureGhost()
 	local pieceId = resolvePieceId()
 	local def = BuildingConfig.Pieces[pieceId]
 	if not def then return end
-	if ghost and ghost.Parent then
-		ghost.Size = def.size
-		return
-	end
-	if ghost then ghost:Destroy() end
-	ghost = Instance.new("Part")
+
+	clearGhost()
+
+	ghost = Instance.new("Model")
 	ghost.Name = "BuildGhost"
-	ghost.Size = def.size
-	ghost.Anchored = true
-	ghost.CanCollide = false
-	ghost.CastShadow = false
-	ghost.Transparency = 0.45
-	ghost.Color = Color3.fromRGB(80, 180, 255)
-	ghost.Material = Enum.Material.ForceField
+
+	ghostPrimary = Instance.new("Part")
+	ghostPrimary.Name = "Primary"
+	ghostPrimary.Size = def.size
+	ghostPrimary.Anchored = true
+	ghostPrimary.CanCollide = false
+	ghostPrimary.CastShadow = false
+	ghostPrimary.Transparency = 0.45
+	ghostPrimary.Color = Color3.fromRGB(80, 180, 255)
+	ghostPrimary.Material = Enum.Material.ForceField
+	ghostPrimary.Parent = ghost
+	ghost.PrimaryPart = ghostPrimary
 	ghost.Parent = workspace
 
+	-- Soft / Hard side markers for walls
+	if def.hasSoftSide then
+		local thick = def.size.Z
+		softMarker = Instance.new("Part")
+		softMarker.Name = "SoftSide"
+		softMarker.Size = Vector3.new(def.size.X * 0.9, def.size.Y * 0.15, 0.15)
+		softMarker.Anchored = true
+		softMarker.CanCollide = false
+		softMarker.Transparency = 0.25
+		softMarker.Color = Color3.fromRGB(80, 200, 100) -- green = soft
+		softMarker.Material = Enum.Material.Neon
+		softMarker.Parent = ghost
+
+		hardMarker = Instance.new("Part")
+		hardMarker.Name = "HardSide"
+		hardMarker.Size = Vector3.new(def.size.X * 0.9, def.size.Y * 0.15, 0.15)
+		hardMarker.Anchored = true
+		hardMarker.CanCollide = false
+		hardMarker.Transparency = 0.25
+		hardMarker.Color = Color3.fromRGB(220, 70, 70) -- red = hard
+		hardMarker.Material = Enum.Material.Neon
+		hardMarker.Parent = ghost
+
+		-- Arrow pointing soft direction (LookVector = soft outward typically)
+		local arrow = Instance.new("Part")
+		arrow.Name = "SoftArrow"
+		arrow.Size = Vector3.new(0.4, 0.4, 1.2)
+		arrow.Anchored = true
+		arrow.CanCollide = false
+		arrow.Transparency = 0.2
+		arrow.Color = Color3.fromRGB(100, 220, 120)
+		arrow.Material = Enum.Material.Neon
+		arrow.Parent = ghost
+	end
+
 	stabilityLabel = Instance.new("BillboardGui")
-	stabilityLabel.Size = UDim2.fromOffset(80, 24)
+	stabilityLabel.Size = UDim2.fromOffset(100, 28)
 	stabilityLabel.StudsOffset = Vector3.new(0, def.size.Y / 2 + 1.5, 0)
 	stabilityLabel.AlwaysOnTop = true
-	stabilityLabel.Parent = ghost
+	stabilityLabel.Parent = ghostPrimary
 	local lab = Instance.new("TextLabel")
 	lab.Name = "Stab"
 	lab.Size = UDim2.fromScale(1, 1)
@@ -112,8 +202,19 @@ local function ensureGhost()
 	lab.Parent = stabilityLabel
 end
 
+local function updateSideMarkers(cf: CFrame, def: any)
+	if not softMarker or not hardMarker or not ghostPrimary then return end
+	local halfZ = def.size.Z / 2 + 0.08
+	softMarker.CFrame = cf * CFrame.new(0, def.size.Y * 0.35, -halfZ)
+	hardMarker.CFrame = cf * CFrame.new(0, def.size.Y * 0.35, halfZ)
+	local arrow = ghost and ghost:FindFirstChild("SoftArrow") :: Part?
+	if arrow then
+		arrow.CFrame = cf * CFrame.new(0, 0, -halfZ - 0.8)
+	end
+end
+
 local function updateGhost()
-	if not ghost then return end
+	if not ghost or not ghostPrimary then return end
 	if not buildMode and not deployMode then return end
 
 	local unitRay = camera:ScreenPointToRay(mouse.X, mouse.Y)
@@ -126,10 +227,25 @@ local function updateGhost()
 	local pieceId = resolvePieceId()
 	local def = BuildingConfig.Pieces[pieceId]
 	local map = buildClientPiecesMap()
-	local candidates = SocketMath.FindCandidates(pieceId, hitPos, map, nil)
+	local occupied = buildOccupiedMap(map)
+	local candidates = SocketMath.FindCandidates(pieceId, hitPos, map, occupied)
 	local best, ok = SocketMath.PickBest(candidates, hitPos)
 
-	-- Ground Y fix for foundations
+	-- Extra client check: reject if another wall center is too close with same orientation
+	if best and def and (def.kind == "Wall" or def.kind == "WallDoorway" or def.kind == "WallWindow" or def.kind == "WallFrame") then
+		local bpos = best.cframe.Position
+		for _, p in map do
+			local pd = BuildingConfig.Pieces[p.pieceId]
+			if pd and (pd.kind == "Wall" or pd.kind == "WallDoorway" or pd.kind == "WallWindow" or pd.kind == "WallFrame") then
+				local d = (p.cframe.Position - bpos).Magnitude
+				if d < 1.5 then
+					ok = false
+					break
+				end
+			end
+		end
+	end
+
 	if best and best.socketKind == "ground" then
 		local down = Workspace:Raycast(Vector3.new(best.cframe.X, hitPos.Y + 80, best.cframe.Z), Vector3.new(0, -200, 0), params)
 		local gy = down and down.Position.Y or hitPos.Y
@@ -144,7 +260,6 @@ local function updateGhost()
 		ok = true
 	end
 
-	-- Free deploy Y
 	if best and def and def.snapMode == "free" then
 		local down = Workspace:Raycast(Vector3.new(best.cframe.X, hitPos.Y + 80, best.cframe.Z), Vector3.new(0, -200, 0), params)
 		local gy = down and down.Position.Y or hitPos.Y
@@ -162,24 +277,28 @@ local function updateGhost()
 	if best then
 		local cf = best.cframe
 		if rotationY ~= 0 and best.socketKind ~= "doorway" and best.socketKind ~= "wall_face" then
-			-- allow Q/E flip for walls/floors
 			cf = CFrame.new(cf.Position) * CFrame.Angles(0, math.rad(rotationY), 0) * (cf - cf.Position)
 		end
-		ghost.CFrame = cf
+		ghost:PivotTo(cf)
 		canPlace = ok
-		ghost.Color = if ok then Color3.fromRGB(80, 200, 120) else Color3.fromRGB(220, 60, 60)
+		local col = if ok then Color3.fromRGB(80, 200, 120) else Color3.fromRGB(220, 60, 60)
+		ghostPrimary.Color = col
+		if def then
+			updateSideMarkers(cf, def)
+		end
 		lastHit = best
 		if stabilityLabel then
 			local lab = stabilityLabel:FindFirstChild("Stab") :: TextLabel?
 			if lab then
-				lab.Text = string.format("%d%%", math.floor(best.stability * 100 + 0.5))
+				local softHint = if def and def.hasSoftSide then "  S→" else ""
+				lab.Text = string.format("%d%%%s", math.floor(best.stability * 100 + 0.5), softHint)
 				lab.TextColor3 = if ok then Color3.fromRGB(180, 255, 180) else Color3.fromRGB(255, 120, 120)
 			end
 		end
 	else
-		ghost.CFrame = CFrame.new(hitPos + Vector3.new(0, 2, 0))
+		ghost:PivotTo(CFrame.new(hitPos + Vector3.new(0, 2, 0)))
 		canPlace = false
-		ghost.Color = Color3.fromRGB(220, 60, 60)
+		ghostPrimary.Color = Color3.fromRGB(220, 60, 60)
 		lastHit = nil
 	end
 end
@@ -190,9 +309,8 @@ function BuildingController:SetBuildMode(enabled: boolean)
 	deployItemId = nil
 	if enabled then
 		ensureGhost()
-	elseif ghost then
-		ghost:Destroy()
-		ghost = nil
+	else
+		clearGhost()
 	end
 end
 
@@ -210,7 +328,7 @@ end
 function BuildingController:CancelDeploy()
 	deployMode = false
 	deployItemId = nil
-	if ghost then ghost:Destroy() ghost = nil end
+	clearGhost()
 end
 
 function BuildingController:CyclePiece()
@@ -225,20 +343,22 @@ function BuildingController:Rotate(dir: number)
 end
 
 function BuildingController:TryPlace()
-	if not ghost or not canPlace then
+	if not ghost or not ghostPrimary or not canPlace then
 		print("[Build] Cannot place (red / no socket)")
 		return
 	end
 	if not remotes then remotes = getRemotes() end
 	if not remotes then return end
+	local cf = ghostPrimary.CFrame
 	if deployMode and deployItemId then
 		if remotes.Deploy then
-			remotes.Deploy:FireServer(deployItemId, ghost.CFrame)
+			remotes.Deploy:FireServer(deployItemId, cf)
 		end
 		return
 	end
 	if not buildMode then return end
-	remotes.Place:FireServer(currentPieceId, ghost.CFrame, false)
+	-- softSideOutward: LookVector points soft side
+	remotes.Place:FireServer(currentPieceId, cf, true)
 	print("[Build] Place:", currentPieceId, "stab", lastHit and lastHit.stability)
 end
 
@@ -284,11 +404,14 @@ function BuildingController:Init()
 		if input.KeyCode == Enum.KeyCode.B then
 			self:SetBuildMode(not buildMode)
 			print("[Build] Mode:", buildMode)
-		elseif input.KeyCode == Enum.KeyCode.R and buildMode then
+		elseif input.KeyCode == Enum.KeyCode.T and (buildMode or deployMode) then
 			self:CyclePiece()
+		elseif input.KeyCode == Enum.KeyCode.R and (buildMode or deployMode) then
+			self:Rotate(1)
 		elseif input.KeyCode == Enum.KeyCode.Q and (buildMode or deployMode) then
 			self:Rotate(-1)
 		elseif input.KeyCode == Enum.KeyCode.E and (buildMode or deployMode) then
+			-- E rotates +90 only in build; interact is handled by inventory when not building
 			self:Rotate(1)
 		elseif input.KeyCode == Enum.KeyCode.F then
 			if equippedItemId == "hammer" then
@@ -329,7 +452,7 @@ function BuildingController:Init()
 		updateGhost()
 	end)
 
-	print("[BuildingController] v0.5 sockets+stability")
+	print("[BuildingController] v0.6 ghost soft/hard · R rotate · T cycle · occupied check")
 end
 
 BuildingController:Init()

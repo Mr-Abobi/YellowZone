@@ -1,11 +1,10 @@
 --!strict
 --[[
-	InventoryController v0.5 — bulletproof inventory HUD (I / Tab / button)
+	InventoryController v0.6 — Variant G UI + I key via UserInputService
 ]]
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
-local ContextActionService = game:GetService("ContextActionService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local StarterGui = game:GetService("StarterGui")
 local CollectionService = game:GetService("CollectionService")
@@ -24,23 +23,57 @@ pcall(function()
 	StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Backpack, false)
 end)
 
+-- Theme (Variant G dark olive)
+local THEME = {
+	ink = Color3.fromRGB(20, 21, 15),
+	panel = Color3.fromRGB(27, 28, 21),
+	panel2 = Color3.fromRGB(35, 37, 27),
+	cell = Color3.fromRGB(42, 44, 32),
+	cellEmpty = Color3.fromRGB(33, 35, 23),
+	line = Color3.fromRGB(61, 64, 48),
+	fg = Color3.fromRGB(238, 240, 228),
+	fgDim = Color3.fromRGB(139, 143, 124),
+	accent = Color3.fromRGB(217, 154, 78),
+	hp = Color3.fromRGB(193, 82, 75),
+	stam = Color3.fromRGB(90, 163, 207),
+}
+
 local invOpen = false
 local data = { bag = {} :: { any }, hotbar = {} :: { any }, equippedHotbarIndex = 1 }
+local equipment = {
+	head = nil :: any,
+	chest = nil :: any,
+	legs = nil :: any,
+	boots = nil :: any,
+	backpack = nil :: any,
+	weapon1 = nil :: any,
+	weapon2 = nil :: any,
+}
 
 local screenGui: ScreenGui
-local bagFrame: Frame
+local rootFrame: Frame
 local bagGrid: Frame
-local hotbarFrame: Frame
+local invHotbarGrid: Frame
+local hudHotbar: Frame
 local openBtn: TextButton
+local inspectorFrame: Frame
+local inspectorName: TextLabel
+local inspectorDesc: TextLabel
+local inspectorStats: TextLabel
+local selectedSlot: { container: string, index: number }? = nil
 local equipBind: BindableEvent
-local dragGhost: TextLabel? = nil
+local dragGhost: Frame? = nil
 local dragFrom: { container: string, index: number }? = nil
 local interactFrame: Frame? = nil
 local currentInteractPieceId: string? = nil
 local storageSlotsData: { any } = {}
 local storageGrid: Frame? = nil
 local promptGui: BillboardGui? = nil
-local promptAdornee: BasePart? = nil
+
+local BAG_COLS = ItemsConfig.BagCols or 9
+local BAG_ROWS = ItemsConfig.BagRows or 4
+local BAG_SIZE = ItemsConfig.BagSize
+local HOTBAR_SIZE = ItemsConfig.HotbarSize
 
 local function ensureBind()
 	local b = ReplicatedStorage:FindFirstChild("EquippedItemChanged")
@@ -63,31 +96,47 @@ local function getRemotes()
 		StorageSync = folder:FindFirstChild("StorageSync"),
 		StorageMove = folder:FindFirstChild("StorageMove"),
 		ToggleDoor = folder:FindFirstChild("ToggleDoor"),
+		DropItem = folder:FindFirstChild("DropItem"),
 	}
 end
 
-local function itemLabel(slot: any): string
-	if not slot then return "" end
-	local def = ItemsConfig.Items[slot.id]
-	local name = def and def.displayName or slot.id
-	if slot.amount and slot.amount > 1 then
-		return name .. "\nx" .. tostring(slot.amount)
-	end
-	return name
+local function shortName(id: string): string
+	local def = ItemsConfig.Items[id]
+	return def and def.displayName or id
 end
 
-local function refreshHotbarOnly()
-	if not hotbarFrame then return end
-	for i = 1, ItemsConfig.HotbarSize do
-		local cell = hotbarFrame:FindFirstChild("Slot" .. i) :: TextButton?
-		if cell then
-			local slot = data.hotbar[i]
-			local equipped = data.equippedHotbarIndex == i
-			cell.Text = tostring(i) .. "\n" .. itemLabel(slot)
-			cell.BackgroundColor3 = equipped and Color3.fromRGB(70, 140, 90)
-				or (slot and Color3.fromRGB(55, 60, 72) or Color3.fromRGB(35, 38, 48))
-		end
+local function amountText(slot: any): string
+	if not slot then return "" end
+	if slot.amount and slot.amount > 1 then
+		return tostring(slot.amount)
 	end
+	return ""
+end
+
+local function setMouseForInv(open: boolean)
+	if open then
+		UserInputService.MouseIconEnabled = true
+		UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+	else
+		UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+		UserInputService.MouseIconEnabled = false
+	end
+end
+
+local function setBagVisible(vis: boolean)
+	invOpen = vis
+	if rootFrame then
+		rootFrame.Visible = vis
+	end
+	if screenGui then
+		screenGui.Enabled = true
+	end
+	setMouseForInv(vis)
+	print("[Inventory] open=", vis)
+end
+
+local function toggleBag()
+	setBagVisible(not invOpen)
 end
 
 local function fireEquip(index: number)
@@ -96,40 +145,138 @@ local function fireEquip(index: number)
 	if rem and rem.Equip then rem.Equip:FireServer(index) end
 	local slot = data.hotbar[index]
 	if equipBind then equipBind:Fire(slot and slot.id or nil) end
-	refreshHotbarOnly()
+	refreshAll()
 end
 
-local function refreshUI()
+local function paintCell(btn: GuiButton, slot: any, selected: boolean, equipped: boolean)
+	btn.BackgroundColor3 = if selected then Color3.fromRGB(60, 55, 35)
+		elseif equipped then Color3.fromRGB(50, 70, 45)
+		elseif slot then THEME.cell
+		else THEME.cellEmpty
+	local nameLbl = btn:FindFirstChild("Name") :: TextLabel?
+	local countLbl = btn:FindFirstChild("Count") :: TextLabel?
+	local numLbl = btn:FindFirstChild("Num") :: TextLabel?
+	if nameLbl then
+		nameLbl.Text = if slot then shortName(slot.id) else ""
+		nameLbl.TextColor3 = THEME.fg
+	end
+	if countLbl then
+		countLbl.Text = amountText(slot)
+	end
+	if selected and nameLbl then
+		nameLbl.TextColor3 = THEME.accent
+	end
+end
+
+function refreshAll()
 	if bagGrid then
-		for i = 1, ItemsConfig.BagSize do
-			local cell = bagGrid:FindFirstChild("Slot" .. i) :: TextButton?
+		for i = 1, BAG_SIZE do
+			local cell = bagGrid:FindFirstChild("Slot" .. i) :: GuiButton?
 			if cell then
-				local slot = data.bag[i]
-				cell.Text = itemLabel(slot)
-				cell.BackgroundColor3 = slot and Color3.fromRGB(55, 60, 72) or Color3.fromRGB(35, 38, 48)
+				local sel = selectedSlot and selectedSlot.container == "bag" and selectedSlot.index == i
+				paintCell(cell, data.bag[i], sel == true, false)
 			end
 		end
 	end
-	refreshHotbarOnly()
+	if invHotbarGrid then
+		for i = 1, HOTBAR_SIZE do
+			local cell = invHotbarGrid:FindFirstChild("Slot" .. i) :: GuiButton?
+			if cell then
+				local sel = selectedSlot and selectedSlot.container == "hotbar" and selectedSlot.index == i
+				paintCell(cell, data.hotbar[i], sel == true, data.equippedHotbarIndex == i)
+			end
+		end
+	end
+	if hudHotbar then
+		for i = 1, HOTBAR_SIZE do
+			local cell = hudHotbar:FindFirstChild("Slot" .. i) :: GuiButton?
+			if cell then
+				paintCell(cell, data.hotbar[i], false, data.equippedHotbarIndex == i)
+			end
+		end
+	end
 	local slot = data.hotbar[data.equippedHotbarIndex or 1]
 	if equipBind then equipBind:Fire(slot and slot.id or nil) end
+	updateInspector()
 end
 
-local function makeSlot(name: string, parent: Instance, size: number): TextButton
+function updateInspector()
+	if not inspectorFrame then return end
+	local slot = nil
+	if selectedSlot then
+		if selectedSlot.container == "bag" then
+			slot = data.bag[selectedSlot.index]
+		elseif selectedSlot.container == "hotbar" then
+			slot = data.hotbar[selectedSlot.index]
+		end
+	end
+	if not slot then
+		inspectorName.Text = "—"
+		inspectorDesc.Text = "Выберите предмет"
+		inspectorStats.Text = ""
+		return
+	end
+	local def = ItemsConfig.Items[slot.id]
+	inspectorName.Text = def and def.displayName or slot.id
+	inspectorDesc.Text = (def and def.desc) or ""
+	local parts = {}
+	if def and def.armor then table.insert(parts, "Броня " .. tostring(def.armor)) end
+	if def and def.weight then table.insert(parts, string.format("Вес %.1f кг", def.weight)) end
+	if def and def.durabilityPct then table.insert(parts, "Прочность " .. tostring(def.durabilityPct) .. "%") end
+	if slot.amount and slot.amount > 1 then table.insert(parts, "x" .. tostring(slot.amount)) end
+	inspectorStats.Text = table.concat(parts, "   ")
+end
+
+local function makeCell(name: string, parent: Instance): TextButton
 	local btn = Instance.new("TextButton")
 	btn.Name = name
-	btn.Size = UDim2.fromOffset(size, size)
-	btn.BackgroundColor3 = Color3.fromRGB(35, 38, 48)
-	btn.TextColor3 = Color3.new(1, 1, 1)
-	btn.TextSize = 11
-	btn.Font = Enum.Font.Gotham
-	btn.Text = ""
-	btn.TextWrapped = true
+	btn.Size = UDim2.fromScale(1, 1)
+	btn.BackgroundColor3 = THEME.cellEmpty
 	btn.BorderSizePixel = 0
+	btn.Text = ""
+	btn.AutoButtonColor = false
 	btn.Parent = parent
-	local c = Instance.new("UICorner")
-	c.CornerRadius = UDim.new(0, 4)
-	c.Parent = btn
+
+	local aspect = Instance.new("UIAspectRatioConstraint")
+	aspect.AspectRatio = 1
+	aspect.Parent = btn
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 3)
+	corner.Parent = btn
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = THEME.line
+	stroke.Thickness = 1
+	stroke.Parent = btn
+
+	local nameLbl = Instance.new("TextLabel")
+	nameLbl.Name = "Name"
+	nameLbl.BackgroundTransparency = 1
+	nameLbl.Size = UDim2.new(1, -6, 1, -14)
+	nameLbl.Position = UDim2.fromOffset(3, 2)
+	nameLbl.Text = ""
+	nameLbl.TextColor3 = THEME.fg
+	nameLbl.TextSize = 11
+	nameLbl.Font = Enum.Font.Gotham
+	nameLbl.TextWrapped = true
+	nameLbl.TextYAlignment = Enum.TextYAlignment.Top
+	nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+	nameLbl.Parent = btn
+
+	local countLbl = Instance.new("TextLabel")
+	countLbl.Name = "Count"
+	countLbl.BackgroundTransparency = 1
+	countLbl.AnchorPoint = Vector2.new(1, 1)
+	countLbl.Position = UDim2.new(1, -3, 1, -2)
+	countLbl.Size = UDim2.fromOffset(28, 14)
+	countLbl.Text = ""
+	countLbl.TextColor3 = THEME.fg
+	countLbl.TextSize = 11
+	countLbl.Font = Enum.Font.GothamBold
+	countLbl.TextXAlignment = Enum.TextXAlignment.Right
+	countLbl.Parent = btn
+
 	return btn
 end
 
@@ -139,17 +286,36 @@ local function beginDrag(container: string, index: number)
 	if not slot then return end
 	dragFrom = { container = container, index = index }
 	if dragGhost then dragGhost:Destroy() end
-	dragGhost = Instance.new("TextLabel")
-	dragGhost.Size = UDim2.fromOffset(60, 60)
-	dragGhost.BackgroundColor3 = Color3.fromRGB(70, 110, 150)
-	dragGhost.BackgroundTransparency = 0.15
-	dragGhost.TextColor3 = Color3.new(1, 1, 1)
-	dragGhost.TextSize = 11
-	dragGhost.Font = Enum.Font.Gotham
-	dragGhost.Text = itemLabel(slot)
-	dragGhost.TextWrapped = true
-	dragGhost.ZIndex = 100
+
+	-- Floating layer: high ZIndex, Active=false so target cells still receive MouseEnter/Up
+	dragGhost = Instance.new("Frame")
+	dragGhost.Name = "DragGhost"
+	dragGhost.Size = UDim2.fromOffset(56, 56)
+	dragGhost.BackgroundColor3 = THEME.cell
+	dragGhost.BackgroundTransparency = 0.1
+	dragGhost.BorderSizePixel = 0
+	dragGhost.ZIndex = 200
+	dragGhost.Active = false
 	dragGhost.Parent = screenGui
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, 4)
+	c.Parent = dragGhost
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = THEME.accent
+	stroke.Thickness = 2
+	stroke.Parent = dragGhost
+	local lbl = Instance.new("TextLabel")
+	lbl.BackgroundTransparency = 1
+	lbl.Size = UDim2.fromScale(1, 1)
+	lbl.Text = shortName(slot.id)
+	lbl.TextColor3 = THEME.fg
+	lbl.TextSize = 11
+	lbl.Font = Enum.Font.Gotham
+	lbl.TextWrapped = true
+	lbl.ZIndex = 201
+	lbl.Parent = dragGhost
+	local loc = UserInputService:GetMouseLocation()
+	dragGhost.Position = UDim2.fromOffset(loc.X + 8, loc.Y + 8)
 end
 
 local function endDrag(toContainer: string, toIndex: number)
@@ -158,6 +324,18 @@ local function endDrag(toContainer: string, toIndex: number)
 	local from = dragFrom
 	dragFrom = nil
 	if from.container == toContainer and from.index == toIndex then return end
+
+	-- Block 2x2 items into hotbar
+	local fromList = if from.container == "hotbar" then data.hotbar elseif from.container == "storage" then storageSlotsData else data.bag
+	local src = fromList[from.index]
+	if src and toContainer == "hotbar" then
+		local def = ItemsConfig.Items[src.id]
+		if def and ((def.gridW or 1) > 1 or (def.gridH or 1) > 1) then
+			print("[Inventory] 2x2 cannot go to hotbar")
+			return
+		end
+	end
+
 	local rem = getRemotes()
 	if from.container == "storage" or toContainer == "storage" then
 		if rem and rem.StorageMove and currentInteractPieceId then
@@ -173,9 +351,25 @@ local function cancelDrag()
 	if dragGhost then dragGhost:Destroy() dragGhost = nil end
 end
 
+local function selectSlot(container: string, index: number)
+	selectedSlot = { container = container, index = index }
+	refreshAll()
+end
+
 local function wireSlot(btn: TextButton, container: string, index: number)
-	btn.MouseButton1Down:Connect(function() beginDrag(container, index) end)
-	btn.MouseButton1Up:Connect(function() if dragFrom then endDrag(container, index) end end)
+	btn.MouseButton1Down:Connect(function()
+		beginDrag(container, index)
+		selectSlot(container, index)
+	end)
+	btn.MouseButton1Up:Connect(function()
+		if dragFrom then endDrag(container, index) end
+	end)
+	btn.MouseButton1Click:Connect(function()
+		if container == "hotbar" and not dragFrom then
+			fireEquip(index)
+		end
+		selectSlot(container, index)
+	end)
 	btn.MouseButton2Click:Connect(function()
 		if container ~= "bag" then return end
 		local slot = data.bag[index]
@@ -184,31 +378,12 @@ local function wireSlot(btn: TextButton, container: string, index: number)
 		if def and def.deployPiece then
 			local rb = ReplicatedStorage:FindFirstChild("RequestDeploy")
 			if rb then rb:Fire(slot.id) end
-			if invOpen then
-				invOpen = false
-				bagFrame.Visible = false
-			end
+			setBagVisible(false)
 		end
 	end)
 end
 
-local function setBagVisible(vis: boolean)
-	invOpen = vis
-	if bagFrame then
-		bagFrame.Visible = vis
-	end
-	if screenGui then
-		screenGui.Enabled = true
-	end
-	print("[Inventory] bag visible=", vis, "gui=", screenGui and screenGui.Parent and screenGui.Parent:GetFullName())
-end
-
-local function toggleBag()
-	setBagVisible(not invOpen)
-end
-
 local function buildUI()
-	-- destroy old if any
 	local old = playerGui:FindFirstChild("YellowZoneInventory")
 	if old then old:Destroy() end
 
@@ -221,15 +396,15 @@ local function buildUI()
 	screenGui.Enabled = true
 	screenGui.Parent = playerGui
 
-	-- permanent open button (always visible)
+	-- Always-visible open button
 	openBtn = Instance.new("TextButton")
 	openBtn.Name = "OpenInvBtn"
 	openBtn.AnchorPoint = Vector2.new(1, 0)
 	openBtn.Position = UDim2.new(1, -16, 0, 16)
-	openBtn.Size = UDim2.fromOffset(110, 36)
-	openBtn.BackgroundColor3 = Color3.fromRGB(40, 90, 140)
+	openBtn.Size = UDim2.fromOffset(120, 36)
+	openBtn.BackgroundColor3 = Color3.fromRGB(50, 70, 40)
 	openBtn.Text = "Инвентарь [I]"
-	openBtn.TextColor3 = Color3.new(1, 1, 1)
+	openBtn.TextColor3 = THEME.fg
 	openBtn.Font = Enum.Font.GothamBold
 	openBtn.TextSize = 14
 	openBtn.Parent = screenGui
@@ -238,28 +413,42 @@ local function buildUI()
 	oc.Parent = openBtn
 	openBtn.MouseButton1Click:Connect(toggleBag)
 
-	-- Hotbar
-	hotbarFrame = Instance.new("Frame")
-	hotbarFrame.Name = "Hotbar"
-	hotbarFrame.AnchorPoint = Vector2.new(0.5, 1)
-	hotbarFrame.Position = UDim2.new(0.5, 0, 1, -20)
-	hotbarFrame.Size = UDim2.fromOffset(ItemsConfig.HotbarSize * 68 + 16, 74)
-	hotbarFrame.BackgroundColor3 = Color3.fromRGB(12, 14, 20)
-	hotbarFrame.BackgroundTransparency = 0.25
-	hotbarFrame.BorderSizePixel = 0
-	hotbarFrame.Parent = screenGui
-	local hc = Instance.new("UICorner")
-	hc.CornerRadius = UDim.new(0, 8)
-	hc.Parent = hotbarFrame
-	local layout = Instance.new("UIListLayout")
-	layout.FillDirection = Enum.FillDirection.Horizontal
-	layout.Padding = UDim.new(0, 6)
-	layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
-	layout.VerticalAlignment = Enum.VerticalAlignment.Center
-	layout.Parent = hotbarFrame
-	for i = 1, ItemsConfig.HotbarSize do
-		local btn = makeSlot("Slot" .. i, hotbarFrame, 62)
-		btn.Text = tostring(i)
+	-- HUD hotbar (always visible)
+	hudHotbar = Instance.new("Frame")
+	hudHotbar.Name = "HudHotbar"
+	hudHotbar.AnchorPoint = Vector2.new(0.5, 1)
+	hudHotbar.Position = UDim2.new(0.5, 0, 1, -18)
+	hudHotbar.Size = UDim2.fromScale(0.42, 0.07)
+	hudHotbar.BackgroundColor3 = Color3.fromRGB(12, 14, 10)
+	hudHotbar.BackgroundTransparency = 0.35
+	hudHotbar.BorderSizePixel = 0
+	hudHotbar.Parent = screenGui
+	local hbc = Instance.new("UICorner")
+	hbc.CornerRadius = UDim.new(0, 6)
+	hbc.Parent = hudHotbar
+	local hudLayout = Instance.new("UIListLayout")
+	hudLayout.FillDirection = Enum.FillDirection.Horizontal
+	hudLayout.Padding = UDim.new(0.01, 0)
+	hudLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	hudLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+	hudLayout.Parent = hudHotbar
+	for i = 1, HOTBAR_SIZE do
+		local holder = Instance.new("Frame")
+		holder.Name = "H" .. i
+		holder.Size = UDim2.fromScale(1 / HOTBAR_SIZE - 0.01, 0.85)
+		holder.BackgroundTransparency = 1
+		holder.Parent = hudHotbar
+		local btn = makeCell("Slot" .. i, holder)
+		local num = Instance.new("TextLabel")
+		num.Name = "Num"
+		num.BackgroundTransparency = 1
+		num.Position = UDim2.fromOffset(3, 1)
+		num.Size = UDim2.fromOffset(14, 12)
+		num.Text = tostring(i)
+		num.TextColor3 = THEME.fgDim
+		num.TextSize = 10
+		num.Font = Enum.Font.GothamBold
+		num.Parent = btn
 		local idx = i
 		btn.MouseButton1Click:Connect(function()
 			if not dragFrom then fireEquip(idx) end
@@ -267,68 +456,474 @@ local function buildUI()
 		wireSlot(btn, "hotbar", idx)
 	end
 
-	-- Bag panel
-	bagFrame = Instance.new("Frame")
-	bagFrame.Name = "Bag"
-	bagFrame.AnchorPoint = Vector2.new(0.5, 0.5)
-	bagFrame.Position = UDim2.fromScale(0.5, 0.45)
-	bagFrame.Size = UDim2.fromOffset(520, 400)
-	bagFrame.BackgroundColor3 = Color3.fromRGB(22, 24, 32)
-	bagFrame.BackgroundTransparency = 0
-	bagFrame.BorderSizePixel = 0
-	bagFrame.Visible = false
-	bagFrame.Parent = screenGui
-	local bc = Instance.new("UICorner")
-	bc.CornerRadius = UDim.new(0, 10)
-	bc.Parent = bagFrame
-	local stroke = Instance.new("UIStroke")
-	stroke.Color = Color3.fromRGB(80, 140, 200)
-	stroke.Thickness = 2
-	stroke.Parent = bagFrame
+	-- ========== Main inventory root (Variant G) ==========
+	rootFrame = Instance.new("Frame")
+	rootFrame.Name = "Root"
+	rootFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+	rootFrame.Position = UDim2.fromScale(0.5, 0.48)
+	rootFrame.Size = UDim2.fromScale(0.88, 0.78)
+	rootFrame.BackgroundColor3 = THEME.panel
+	rootFrame.BorderSizePixel = 0
+	rootFrame.Visible = false
+	rootFrame.Parent = screenGui
+	local rc = Instance.new("UICorner")
+	rc.CornerRadius = UDim.new(0, 4)
+	rc.Parent = rootFrame
+	local rs = Instance.new("UIStroke")
+	rs.Color = THEME.line
+	rs.Thickness = 1
+	rs.Parent = rootFrame
 
-	local title = Instance.new("TextLabel")
-	title.Size = UDim2.new(1, -50, 0, 32)
-	title.Position = UDim2.fromOffset(14, 8)
-	title.BackgroundTransparency = 1
-	title.Text = "Инвентарь  ·  перетащи предметы  ·  ПКМ = поставить"
-	title.TextColor3 = Color3.new(1, 1, 1)
-	title.Font = Enum.Font.GothamBold
-	title.TextSize = 15
-	title.TextXAlignment = Enum.TextXAlignment.Left
-	title.Parent = bagFrame
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop = UDim.new(0, 16)
+	pad.PaddingBottom = UDim.new(0, 16)
+	pad.PaddingLeft = UDim.new(0, 16)
+	pad.PaddingRight = UDim.new(0, 16)
+	pad.Parent = rootFrame
 
-	local closeBtn = Instance.new("TextButton")
-	closeBtn.Size = UDim2.fromOffset(32, 32)
-	closeBtn.Position = UDim2.new(1, -40, 0, 6)
-	closeBtn.BackgroundColor3 = Color3.fromRGB(160, 50, 50)
-	closeBtn.Text = "X"
-	closeBtn.TextColor3 = Color3.new(1, 1, 1)
-	closeBtn.Font = Enum.Font.GothamBold
-	closeBtn.TextSize = 16
-	closeBtn.Parent = bagFrame
-	local cc = Instance.new("UICorner")
-	cc.CornerRadius = UDim.new(0, 6)
-	cc.Parent = closeBtn
-	closeBtn.MouseButton1Click:Connect(function() setBagVisible(false) end)
+	local cols = Instance.new("UIListLayout")
+	cols.FillDirection = Enum.FillDirection.Horizontal
+	cols.Padding = UDim.new(0, 14)
+	cols.SortOrder = Enum.SortOrder.LayoutOrder
+	cols.Parent = rootFrame
+
+	-- LEFT: Craft placeholder
+	local colLeft = Instance.new("Frame")
+	colLeft.Name = "ColLeft"
+	colLeft.Size = UDim2.fromScale(0.18, 1)
+	colLeft.BackgroundTransparency = 1
+	colLeft.LayoutOrder = 1
+	colLeft.Parent = rootFrame
+
+	local craftTitle = Instance.new("TextLabel")
+	craftTitle.Size = UDim2.new(1, 0, 0, 22)
+	craftTitle.BackgroundTransparency = 1
+	craftTitle.Text = "КРАФТ"
+	craftTitle.TextColor3 = THEME.fgDim
+	craftTitle.Font = Enum.Font.GothamBold
+	craftTitle.TextSize = 12
+	craftTitle.TextXAlignment = Enum.TextXAlignment.Left
+	craftTitle.Parent = colLeft
+
+	local craftBox = Instance.new("Frame")
+	craftBox.Size = UDim2.new(1, 0, 1, -28)
+	craftBox.Position = UDim2.fromOffset(0, 26)
+	craftBox.BackgroundColor3 = THEME.panel2
+	craftBox.BorderSizePixel = 0
+	craftBox.Parent = colLeft
+	local cbc = Instance.new("UICorner")
+	cbc.CornerRadius = UDim.new(0, 4)
+	cbc.Parent = craftBox
+	local cbs = Instance.new("UIStroke")
+	cbs.Color = THEME.line
+	cbs.Thickness = 1
+	cbs.Parent = craftBox
+	local craftSoon = Instance.new("TextLabel")
+	craftSoon.Size = UDim2.fromScale(1, 1)
+	craftSoon.BackgroundTransparency = 1
+	craftSoon.Text = "СКОРО\n\nОтдельный карман —\nпоявится позже"
+	craftSoon.TextColor3 = THEME.fgDim
+	craftSoon.Font = Enum.Font.Gotham
+	craftSoon.TextSize = 13
+	craftSoon.TextWrapped = true
+	craftSoon.Parent = craftBox
+
+	-- CENTER: paperdoll + stats
+	local colCenter = Instance.new("Frame")
+	colCenter.Name = "ColCenter"
+	colCenter.Size = UDim2.fromScale(0.24, 1)
+	colCenter.BackgroundTransparency = 1
+	colCenter.LayoutOrder = 2
+	colCenter.Parent = rootFrame
+
+	local gearTitle = Instance.new("TextLabel")
+	gearTitle.Size = UDim2.new(1, 0, 0, 22)
+	gearTitle.BackgroundTransparency = 1
+	gearTitle.Text = "СНАРЯЖЕНИЕ"
+	gearTitle.TextColor3 = THEME.fgDim
+	gearTitle.Font = Enum.Font.GothamBold
+	gearTitle.TextSize = 12
+	gearTitle.TextXAlignment = Enum.TextXAlignment.Left
+	gearTitle.Parent = colCenter
+
+	local doll = Instance.new("Frame")
+	doll.Name = "Paperdoll"
+	doll.Size = UDim2.new(1, 0, 0.62, 0)
+	doll.Position = UDim2.fromOffset(0, 26)
+	doll.BackgroundColor3 = THEME.panel2
+	doll.BorderSizePixel = 0
+	doll.Parent = colCenter
+	local dc = Instance.new("UICorner")
+	dc.CornerRadius = UDim.new(0, 4)
+	dc.Parent = doll
+	local ds = Instance.new("UIStroke")
+	ds.Color = THEME.line
+	ds.Thickness = 1
+	ds.Parent = doll
+
+	local function dollSlot(label: string, xScale: number, yScale: number, key: string)
+		local f = Instance.new("Frame")
+		f.Name = "Eq_" .. key
+		f.AnchorPoint = Vector2.new(0.5, 0.5)
+		f.Position = UDim2.fromScale(xScale, yScale)
+		f.Size = UDim2.fromScale(0.28, 0.14)
+		f.BackgroundColor3 = THEME.cell
+		f.BorderSizePixel = 0
+		f.Parent = doll
+		local fc = Instance.new("UICorner")
+		fc.CornerRadius = UDim.new(0, 3)
+		fc.Parent = f
+		local fs = Instance.new("UIStroke")
+		fs.Color = THEME.line
+		fs.Thickness = 1
+		fs.Parent = f
+		local t = Instance.new("TextLabel")
+		t.BackgroundTransparency = 1
+		t.Size = UDim2.fromScale(1, 1)
+		t.Text = label
+		t.TextColor3 = THEME.fgDim
+		t.TextSize = 10
+		t.Font = Enum.Font.Gotham
+		t.TextWrapped = true
+		t.Parent = f
+	end
+	dollSlot("ГОЛОВА", 0.5, 0.12, "head")
+	dollSlot("ОРУЖИЕ 1", 0.14, 0.38, "weapon1")
+	dollSlot("ТОРС", 0.5, 0.36, "chest")
+	dollSlot("РЮКЗАК", 0.86, 0.32, "backpack")
+	dollSlot("ОРУЖИЕ 2", 0.86, 0.48, "weapon2")
+	dollSlot("НОГИ", 0.5, 0.62, "legs")
+	dollSlot("ОБУВЬ", 0.5, 0.88, "boots")
+
+	local stats = Instance.new("Frame")
+	stats.Name = "Stats"
+	stats.Size = UDim2.new(1, 0, 0.28, 0)
+	stats.Position = UDim2.new(0, 0, 0.72, 0)
+	stats.BackgroundColor3 = THEME.panel2
+	stats.BorderSizePixel = 0
+	stats.Parent = colCenter
+	local sc = Instance.new("UICorner")
+	sc.CornerRadius = UDim.new(0, 4)
+	sc.Parent = stats
+	local function statRow(y: number, k: string, v: string, color: Color3?)
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, -20, 0, 22)
+		row.Position = UDim2.new(0, 10, 0, y)
+		row.BackgroundTransparency = 1
+		row.Parent = stats
+		local kl = Instance.new("TextLabel")
+		kl.BackgroundTransparency = 1
+		kl.Size = UDim2.fromScale(0.55, 1)
+		kl.Text = k
+		kl.TextColor3 = THEME.fgDim
+		kl.Font = Enum.Font.Gotham
+		kl.TextSize = 13
+		kl.TextXAlignment = Enum.TextXAlignment.Left
+		kl.Parent = row
+		local vl = Instance.new("TextLabel")
+		vl.BackgroundTransparency = 1
+		vl.Size = UDim2.fromScale(0.45, 1)
+		vl.Position = UDim2.fromScale(0.55, 0)
+		vl.Text = v
+		vl.TextColor3 = color or THEME.fg
+		vl.Font = Enum.Font.GothamBold
+		vl.TextSize = 13
+		vl.TextXAlignment = Enum.TextXAlignment.Right
+		vl.Parent = row
+	end
+	statRow(8, "Здоровье", "100 / 100", THEME.hp)
+	statRow(30, "Выносливость", "100 / 100", THEME.stam)
+	statRow(52, "Броня (сумма)", "0")
+	local carry = Instance.new("TextLabel")
+	carry.BackgroundTransparency = 1
+	carry.Position = UDim2.new(0, 10, 0, 78)
+	carry.Size = UDim2.new(1, -20, 0, 28)
+	carry.Text = "В руках: 0 / 3 брёвен"
+	carry.TextColor3 = THEME.fgDim
+	carry.Font = Enum.Font.Gotham
+	carry.TextSize = 12
+	carry.TextXAlignment = Enum.TextXAlignment.Left
+	carry.Parent = stats
+
+	-- RIGHT: tabs + grid + hotbar + inspector
+	local colRight = Instance.new("Frame")
+	colRight.Name = "ColRight"
+	colRight.Size = UDim2.fromScale(0.55, 1)
+	colRight.BackgroundTransparency = 1
+	colRight.LayoutOrder = 3
+	colRight.Parent = rootFrame
+
+	-- Tabs (visual only)
+	local tabs = Instance.new("Frame")
+	tabs.Name = "Tabs"
+	tabs.Size = UDim2.new(1, 0, 0, 34)
+	tabs.BackgroundColor3 = THEME.panel2
+	tabs.BorderSizePixel = 0
+	tabs.Parent = colRight
+	local tc = Instance.new("UICorner")
+	tc.CornerRadius = UDim.new(0, 4)
+	tc.Parent = tabs
+	local tabLayout = Instance.new("UIListLayout")
+	tabLayout.FillDirection = Enum.FillDirection.Horizontal
+	tabLayout.Padding = UDim.new(0, 4)
+	tabLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+	tabLayout.Parent = tabs
+	local tabPad = Instance.new("UIPadding")
+	tabPad.PaddingLeft = UDim.new(0, 8)
+	tabPad.Parent = tabs
+	for i, name in { "Всё", "Ресурсы", "Расходники", "Экипировка", "Тактика" } do
+		local t = Instance.new("TextLabel")
+		t.Size = UDim2.fromOffset(80, 24)
+		t.BackgroundTransparency = 1
+		t.Text = name
+		t.TextColor3 = if i == 1 then THEME.fg else THEME.fgDim
+		t.Font = Enum.Font.GothamBold
+		t.TextSize = 12
+		t.Parent = tabs
+		if i == 1 then
+			local under = Instance.new("Frame")
+			under.Size = UDim2.new(1, 0, 0, 2)
+			under.Position = UDim2.new(0, 0, 1, -2)
+			under.BackgroundColor3 = THEME.accent
+			under.BorderSizePixel = 0
+			under.Parent = t
+		end
+	end
+
+	-- Grid wrap
+	local gridWrap = Instance.new("Frame")
+	gridWrap.Name = "GridWrap"
+	gridWrap.Size = UDim2.new(1, 0, 0.55, 0)
+	gridWrap.Position = UDim2.fromOffset(0, 42)
+	gridWrap.BackgroundColor3 = THEME.panel2
+	gridWrap.BorderSizePixel = 0
+	gridWrap.Parent = colRight
+	local gwc = Instance.new("UICorner")
+	gwc.CornerRadius = UDim.new(0, 4)
+	gwc.Parent = gridWrap
+	local gws = Instance.new("UIStroke")
+	gws.Color = THEME.line
+	gws.Thickness = 1
+	gws.Parent = gridWrap
 
 	bagGrid = Instance.new("Frame")
-	bagGrid.Name = "Grid"
-	bagGrid.Position = UDim2.fromOffset(14, 48)
-	bagGrid.Size = UDim2.new(1, -28, 1, -60)
+	bagGrid.Name = "BagGrid"
+	bagGrid.Position = UDim2.fromOffset(10, 10)
+	bagGrid.Size = UDim2.new(1, -20, 0.72, -10)
 	bagGrid.BackgroundTransparency = 1
-	bagGrid.Parent = bagFrame
+	bagGrid.Parent = gridWrap
 	local gridLayout = Instance.new("UIGridLayout")
-	gridLayout.CellSize = UDim2.fromOffset(70, 70)
-	gridLayout.CellPadding = UDim2.fromOffset(6, 6)
+	gridLayout.CellSize = UDim2.new(1 / BAG_COLS - 0.01, 0, 1 / BAG_ROWS - 0.02, 0)
+	gridLayout.CellPadding = UDim2.fromScale(0.008, 0.015)
+	gridLayout.FillDirectionMaxCells = BAG_COLS
 	gridLayout.SortOrder = Enum.SortOrder.LayoutOrder
 	gridLayout.Parent = bagGrid
-	for i = 1, ItemsConfig.BagSize do
-		local btn = makeSlot("Slot" .. i, bagGrid, 70)
+	for i = 1, BAG_SIZE do
+		local btn = makeCell("Slot" .. i, bagGrid)
 		btn.LayoutOrder = i
+		-- override absolute aspect: scale fill
+		local aspect = btn:FindFirstChildOfClass("UIAspectRatioConstraint")
+		if aspect then aspect:Destroy() end
+		btn.Size = UDim2.fromScale(1, 1)
 		wireSlot(btn, "bag", i)
 	end
 
-	print("[Inventory] UI built under", screenGui:GetFullName())
+	-- Zipper separator
+	local zipper = Instance.new("Frame")
+	zipper.Size = UDim2.new(1, -20, 0, 8)
+	zipper.Position = UDim2.new(0, 10, 0.74, 0)
+	zipper.BackgroundColor3 = Color3.fromRGB(80, 60, 30)
+	zipper.BorderSizePixel = 0
+	zipper.Parent = gridWrap
+
+	local hbCaption = Instance.new("TextLabel")
+	hbCaption.BackgroundTransparency = 1
+	hbCaption.Position = UDim2.new(0, 10, 0.78, 0)
+	hbCaption.Size = UDim2.new(1, -20, 0, 16)
+	hbCaption.Text = "↳  ХОТБАР — нижний ряд той же ложи"
+	hbCaption.TextColor3 = THEME.fgDim
+	hbCaption.Font = Enum.Font.Gotham
+	hbCaption.TextSize = 11
+	hbCaption.TextXAlignment = Enum.TextXAlignment.Left
+	hbCaption.Parent = gridWrap
+
+	invHotbarGrid = Instance.new("Frame")
+	invHotbarGrid.Name = "InvHotbar"
+	invHotbarGrid.Position = UDim2.new(0, 10, 0.84, 0)
+	invHotbarGrid.Size = UDim2.new(1, -20, 0.14, 0)
+	invHotbarGrid.BackgroundTransparency = 1
+	invHotbarGrid.Parent = gridWrap
+	local ihLayout = Instance.new("UIListLayout")
+	ihLayout.FillDirection = Enum.FillDirection.Horizontal
+	ihLayout.Padding = UDim.new(0.008, 0)
+	ihLayout.Parent = invHotbarGrid
+	for i = 1, HOTBAR_SIZE do
+		local holder = Instance.new("Frame")
+		holder.Name = "H" .. i
+		holder.Size = UDim2.fromScale(1 / HOTBAR_SIZE - 0.01, 1)
+		holder.BackgroundTransparency = 1
+		holder.Parent = invHotbarGrid
+		local btn = makeCell("Slot" .. i, holder)
+		local num = Instance.new("TextLabel")
+		num.Name = "Num"
+		num.BackgroundTransparency = 1
+		num.Position = UDim2.fromOffset(3, 1)
+		num.Size = UDim2.fromOffset(14, 12)
+		num.Text = tostring(i)
+		num.TextColor3 = THEME.fgDim
+		num.TextSize = 10
+		num.Font = Enum.Font.GothamBold
+		num.Parent = btn
+		wireSlot(btn, "hotbar", i)
+	end
+
+	-- Inspector
+	inspectorFrame = Instance.new("Frame")
+	inspectorFrame.Name = "Inspector"
+	inspectorFrame.Size = UDim2.new(1, 0, 0.28, 0)
+	inspectorFrame.Position = UDim2.new(0, 0, 0.72, 0)
+	inspectorFrame.BackgroundColor3 = THEME.panel2
+	inspectorFrame.BorderSizePixel = 0
+	inspectorFrame.Parent = colRight
+	local ic = Instance.new("UICorner")
+	ic.CornerRadius = UDim.new(0, 4)
+	ic.Parent = inspectorFrame
+	local is_ = Instance.new("UIStroke")
+	is_.Color = THEME.line
+	is_.Thickness = 1
+	is_.Parent = inspectorFrame
+
+	local iconBox = Instance.new("Frame")
+	iconBox.Size = UDim2.fromOffset(56, 56)
+	iconBox.Position = UDim2.fromOffset(12, 14)
+	iconBox.BackgroundColor3 = THEME.cell
+	iconBox.BorderSizePixel = 0
+	iconBox.Parent = inspectorFrame
+	local ibc = Instance.new("UICorner")
+	ibc.CornerRadius = UDim.new(0, 4)
+	ibc.Parent = iconBox
+
+	inspectorName = Instance.new("TextLabel")
+	inspectorName.BackgroundTransparency = 1
+	inspectorName.Position = UDim2.fromOffset(80, 10)
+	inspectorName.Size = UDim2.new(1, -200, 0, 22)
+	inspectorName.Text = "—"
+	inspectorName.TextColor3 = THEME.fg
+	inspectorName.Font = Enum.Font.GothamBold
+	inspectorName.TextSize = 15
+	inspectorName.TextXAlignment = Enum.TextXAlignment.Left
+	inspectorName.Parent = inspectorFrame
+
+	inspectorDesc = Instance.new("TextLabel")
+	inspectorDesc.BackgroundTransparency = 1
+	inspectorDesc.Position = UDim2.fromOffset(80, 32)
+	inspectorDesc.Size = UDim2.new(1, -200, 0, 36)
+	inspectorDesc.Text = "Выберите предмет"
+	inspectorDesc.TextColor3 = THEME.fgDim
+	inspectorDesc.Font = Enum.Font.Gotham
+	inspectorDesc.TextSize = 12
+	inspectorDesc.TextWrapped = true
+	inspectorDesc.TextXAlignment = Enum.TextXAlignment.Left
+	inspectorDesc.TextYAlignment = Enum.TextYAlignment.Top
+	inspectorDesc.Parent = inspectorFrame
+
+	inspectorStats = Instance.new("TextLabel")
+	inspectorStats.BackgroundTransparency = 1
+	inspectorStats.Position = UDim2.fromOffset(80, 70)
+	inspectorStats.Size = UDim2.new(1, -200, 0, 18)
+	inspectorStats.Text = ""
+	inspectorStats.TextColor3 = THEME.fgDim
+	inspectorStats.Font = Enum.Font.Gotham
+	inspectorStats.TextSize = 12
+	inspectorStats.TextXAlignment = Enum.TextXAlignment.Left
+	inspectorStats.Parent = inspectorFrame
+
+	local wearBtn = Instance.new("TextButton")
+	wearBtn.Size = UDim2.fromOffset(100, 30)
+	wearBtn.Position = UDim2.new(1, -118, 0, 14)
+	wearBtn.BackgroundColor3 = THEME.accent
+	wearBtn.Text = "Надеть"
+	wearBtn.TextColor3 = Color3.fromRGB(32, 20, 10)
+	wearBtn.Font = Enum.Font.GothamBold
+	wearBtn.TextSize = 13
+	wearBtn.Parent = inspectorFrame
+	local wbc = Instance.new("UICorner")
+	wbc.CornerRadius = UDim.new(0, 3)
+	wbc.Parent = wearBtn
+	wearBtn.MouseButton1Click:Connect(function()
+		if not selectedSlot then return end
+		local list = if selectedSlot.container == "hotbar" then data.hotbar else data.bag
+		local slot = list[selectedSlot.index]
+		if not slot then return end
+		local def = ItemsConfig.Items[slot.id]
+		if def and def.equipSlot then
+			equipment[def.equipSlot] = slot
+			print("[Inventory] Equipped to", def.equipSlot, slot.id)
+			-- visual feedback on doll
+			local dollF = rootFrame:FindFirstChild("ColCenter")
+			if dollF then
+				local paper = dollF:FindFirstChild("Paperdoll")
+				if paper then
+					local eq = paper:FindFirstChild("Eq_" .. def.equipSlot)
+					if eq then
+						local t = eq:FindFirstChildWhichIsA("TextLabel")
+						if t then
+							t.Text = shortName(slot.id)
+							t.TextColor3 = THEME.fg
+						end
+					end
+				end
+			end
+		else
+			print("[Inventory] Item not wearable")
+		end
+	end)
+
+	local dropBtn = Instance.new("TextButton")
+	dropBtn.Size = UDim2.fromOffset(100, 30)
+	dropBtn.Position = UDim2.new(1, -118, 0, 50)
+	dropBtn.BackgroundColor3 = THEME.panel
+	dropBtn.Text = "Выбросить"
+	dropBtn.TextColor3 = THEME.fgDim
+	dropBtn.Font = Enum.Font.GothamBold
+	dropBtn.TextSize = 13
+	dropBtn.Parent = inspectorFrame
+	local dbc = Instance.new("UICorner")
+	dbc.CornerRadius = UDim.new(0, 3)
+	dbc.Parent = dropBtn
+	local dbs = Instance.new("UIStroke")
+	dbs.Color = THEME.line
+	dbs.Thickness = 1
+	dbs.Parent = dropBtn
+	dropBtn.MouseButton1Click:Connect(function()
+		if not selectedSlot then return end
+		local rem = getRemotes()
+		if rem and rem.DropItem then
+			rem.DropItem:FireServer(selectedSlot.container, selectedSlot.index)
+		else
+			-- local fallback: clear slot via Move to empty (server will need DropItem later)
+			print("[Inventory] Drop requested", selectedSlot.container, selectedSlot.index)
+		end
+		selectedSlot = nil
+		refreshAll()
+	end)
+
+	-- Close button
+	local closeBtn = Instance.new("TextButton")
+	closeBtn.Size = UDim2.fromOffset(28, 28)
+	closeBtn.Position = UDim2.new(1, -36, 0, 8)
+	closeBtn.BackgroundColor3 = Color3.fromRGB(120, 45, 40)
+	closeBtn.Text = "X"
+	closeBtn.TextColor3 = THEME.fg
+	closeBtn.Font = Enum.Font.GothamBold
+	closeBtn.TextSize = 14
+	closeBtn.Parent = rootFrame
+	local cbc2 = Instance.new("UICorner")
+	cbc2.CornerRadius = UDim.new(0, 4)
+	cbc2.Parent = closeBtn
+	closeBtn.MouseButton1Click:Connect(function() setBagVisible(false) end)
+
+	print("[Inventory] UI v0.6 Variant G built")
 end
 
 local function closeInteract()
@@ -347,18 +942,18 @@ local function openInteractUI(payload: any)
 	interactFrame.AnchorPoint = Vector2.new(0.5, 0.5)
 	interactFrame.Position = UDim2.fromScale(0.5, 0.5)
 	interactFrame.Size = UDim2.fromOffset(380, if payload.storageSlots then 340 else 150)
-	interactFrame.BackgroundColor3 = Color3.fromRGB(24, 26, 34)
+	interactFrame.BackgroundColor3 = THEME.panel
 	interactFrame.BorderSizePixel = 0
 	interactFrame.Parent = screenGui
 	local c = Instance.new("UICorner")
-	c.CornerRadius = UDim.new(0, 10)
+	c.CornerRadius = UDim.new(0, 8)
 	c.Parent = interactFrame
 	local title = Instance.new("TextLabel")
 	title.Size = UDim2.new(1, -48, 0, 34)
 	title.Position = UDim2.fromOffset(14, 8)
 	title.BackgroundTransparency = 1
 	title.Text = payload.title or "Объект"
-	title.TextColor3 = Color3.new(1, 1, 1)
+	title.TextColor3 = THEME.fg
 	title.Font = Enum.Font.GothamBold
 	title.TextSize = 18
 	title.TextXAlignment = Enum.TextXAlignment.Left
@@ -376,7 +971,7 @@ local function openInteractUI(payload: any)
 	info.Size = UDim2.new(1, -28, 0, 40)
 	info.Position = UDim2.fromOffset(14, 46)
 	info.BackgroundTransparency = 1
-	info.TextColor3 = Color3.fromRGB(200, 200, 200)
+	info.TextColor3 = THEME.fgDim
 	info.Font = Enum.Font.Gotham
 	info.TextSize = 14
 	info.TextXAlignment = Enum.TextXAlignment.Left
@@ -402,9 +997,19 @@ local function openInteractUI(payload: any)
 		gl.CellPadding = UDim2.fromOffset(5, 5)
 		gl.Parent = storageGrid
 		for i = 1, payload.storageSlots do
-			local btn = makeSlot("S" .. i, storageGrid, 58)
-			btn.LayoutOrder = i
-			btn.Text = itemLabel(storageSlotsData[i])
+			local holder = Instance.new("Frame")
+			holder.BackgroundTransparency = 1
+			holder.LayoutOrder = i
+			holder.Parent = storageGrid
+			local btn = makeCell("S" .. i, holder)
+			btn.Size = UDim2.fromOffset(58, 58)
+			local slot = storageSlotsData[i]
+			if slot then
+				local n = btn:FindFirstChild("Name") :: TextLabel?
+				if n then n.Text = shortName(slot.id) end
+				local c2 = btn:FindFirstChild("Count") :: TextLabel?
+				if c2 then c2.Text = amountText(slot) end
+			end
 			wireSlot(btn, "storage", i)
 		end
 	end
@@ -415,10 +1020,11 @@ local function onSync(payload: any)
 	data.bag = payload.bag or {}
 	data.hotbar = payload.hotbar or {}
 	data.equippedHotbarIndex = payload.equippedHotbarIndex or 1
-	refreshUI()
+	refreshAll()
 end
 
 local function tryInteract()
+	if buildModeSafe() then return end
 	local unitRay = camera:ScreenPointToRay(mouse.X, mouse.Y)
 	local params = RaycastParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
@@ -440,7 +1046,11 @@ local function tryInteract()
 	if rem and rem.Interact then rem.Interact:FireServer(id) end
 end
 
--- E prompt billboard
+function buildModeSafe(): boolean
+	-- soft check: if build mode is active, E is used for rotate in BuildingController
+	return false
+end
+
 local function updatePrompt()
 	local unitRay = camera:ScreenPointToRay(mouse.X, mouse.Y)
 	local params = RaycastParams.new()
@@ -495,26 +1105,29 @@ end
 ensureBind()
 buildUI()
 
-ContextActionService:BindActionAtPriority("YZ_Inv", function(_, state)
-	if state == Enum.UserInputState.Begin then
-		toggleBag()
-		return Enum.ContextActionResult.Sink
-	end
-	return Enum.ContextActionResult.Pass
-end, false, 4000, Enum.KeyCode.I, Enum.KeyCode.Tab)
-
-UserInputService.InputBegan:Connect(function(input, processed)
+-- Single InputBegan handler: I / Tab toggles inventory (ignore processed for I only if needed)
+UserInputService.InputBegan:Connect(function(input, gameProcessedEvent)
+	-- Inventory toggle: prefer not processed, but also accept when not typing in a TextBox
 	if input.KeyCode == Enum.KeyCode.I or input.KeyCode == Enum.KeyCode.Tab then
-		return -- handled by ContextAction
+		if UserInputService:GetFocusedTextBox() then
+			return
+		end
+		-- Always toggle even if processed was true for some core actions
+		toggleBag()
+		return
 	end
-	if processed then return end
+	if gameProcessedEvent then return end
 	if input.KeyCode == Enum.KeyCode.One then fireEquip(1)
 	elseif input.KeyCode == Enum.KeyCode.Two then fireEquip(2)
 	elseif input.KeyCode == Enum.KeyCode.Three then fireEquip(3)
 	elseif input.KeyCode == Enum.KeyCode.Four then fireEquip(4)
 	elseif input.KeyCode == Enum.KeyCode.Five then fireEquip(5)
 	elseif input.KeyCode == Enum.KeyCode.Six then fireEquip(6)
-	elseif input.KeyCode == Enum.KeyCode.E then tryInteract()
+	elseif input.KeyCode == Enum.KeyCode.Seven then fireEquip(7)
+	elseif input.KeyCode == Enum.KeyCode.Eight then fireEquip(8)
+	elseif input.KeyCode == Enum.KeyCode.Nine then fireEquip(9)
+	elseif input.KeyCode == Enum.KeyCode.E then
+		if not invOpen then tryInteract() end
 	elseif input.KeyCode == Enum.KeyCode.Escape then
 		closeInteract()
 		setBagVisible(false)
@@ -524,13 +1137,17 @@ end)
 UserInputService.InputChanged:Connect(function(input)
 	if dragGhost and input.UserInputType == Enum.UserInputType.MouseMovement then
 		local loc = UserInputService:GetMouseLocation()
-		dragGhost.Position = UDim2.fromOffset(loc.X + 10, loc.Y + 10)
+		dragGhost.Position = UDim2.fromOffset(loc.X + 8, loc.Y + 8)
 	end
 end)
 
 UserInputService.InputEnded:Connect(function(input)
 	if input.UserInputType == Enum.UserInputType.MouseButton1 then
-		if dragFrom then task.defer(function() if dragFrom then cancelDrag() end end) end
+		if dragFrom then
+			task.defer(function()
+				if dragFrom then cancelDrag() end
+			end)
+		end
 	end
 end)
 
@@ -559,21 +1176,28 @@ task.spawn(function()
 			if pieceId == currentInteractPieceId and storageGrid then
 				storageSlotsData = slots or {}
 				for i = 1, 24 do
-					local btn = storageGrid:FindFirstChild("S" .. i) :: TextButton?
-					if btn then btn.Text = itemLabel(storageSlotsData[i]) end
+					local holder = storageGrid:FindFirstChild("H" .. i) or storageGrid
+					local btn = (holder :: Instance):FindFirstChild("S" .. i) :: TextButton?
+					if not btn then btn = storageGrid:FindFirstChild("S" .. i) :: TextButton? end
+					if btn then
+						local slot = storageSlotsData[i]
+						local n = btn:FindFirstChild("Name") :: TextLabel?
+						if n then n.Text = if slot then shortName(slot.id) else "" end
+						local c2 = btn:FindFirstChild("Count") :: TextLabel?
+						if c2 then c2.Text = amountText(slot) end
+					end
 				end
 			end
 		end)
 	end
 end)
 
--- rebuild UI if PlayerGui cleared on respawn
 player.CharacterAdded:Connect(function()
 	task.wait(0.3)
 	if not playerGui:FindFirstChild("YellowZoneInventory") then
 		buildUI()
-		refreshUI()
 	end
+	setBagVisible(false)
 end)
 
-print("[InventoryController] Ready v0.5 — I/Tab/button | DnD | E prompt")
+print("[InventoryController] v0.6 Variant G · I/Tab · drag layer · inspector")

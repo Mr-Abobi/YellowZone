@@ -259,12 +259,21 @@ local function buildRampVisual(model: Model, cframe: CFrame, color: Color3)
 end
 
 local function buildWallLadderVisual(model: Model, cframe: CFrame, color: Color3)
+	-- Rails against wall; rungs protrude on +local Z (climb face).
+	-- SocketMath orients +Z away from wall core so steps are usable from outside and inside.
 	local cell = BuildingConfig.Rules.CellSize
-	local rails = part("Rails", Vector3.new(2, cell * 0.95, 0.22), cframe, color, Enum.Material.Wood, model)
+	local rails = part("Rails", Vector3.new(2, cell * 0.95, 0.2), cframe, color, Enum.Material.Wood, model)
 	model.PrimaryPart = rails
-	for i = 1, 6 do
-		local t = (i - 0.5) / 6
-		part("Rung" .. i, Vector3.new(1.7, 0.18, 0.32), cframe * CFrame.new(0, (t - 0.5) * cell * 0.9, 0.22), color, Enum.Material.Wood, model)
+	for i = 1, 7 do
+		local t = (i - 0.5) / 7
+		part(
+			"Rung" .. i,
+			Vector3.new(1.65, 0.16, 0.4),
+			cframe * CFrame.new(0, (t - 0.5) * cell * 0.88, 0.28),
+			color,
+			Enum.Material.Wood,
+			model
+		)
 	end
 end
 
@@ -334,7 +343,6 @@ function BuildingService:PlacePiece(player: Player, pieceId: string, cframe: CFr
 	local hp = def.baseHp or BuildingConfig.GetHpForGrade(grade)
 
 	local stability = 1.0
-	-- stability passed via softSideOutward? use attribute from client in future; compute from nearest
 	local candidates = SocketMath.FindCandidates(pieceId, cframe.Position, pieces, occupiedEdges)
 	local best, ok = SocketMath.PickBest(candidates, cframe.Position)
 	if best then
@@ -345,6 +353,18 @@ function BuildingService:PlacePiece(player: Player, pieceId: string, cframe: CFr
 	end
 	if not SocketMath.IsPlaceable(stability) and def.kind ~= "Foundation" and def.snapMode ~= "free" then
 		return false, "Stability too low"
+	end
+
+	-- Prevent wall-inside-wall: same center + similar orientation
+	if def.kind == "Wall" or def.kind == "WallDoorway" or def.kind == "WallWindow" or def.kind == "WallFrame" then
+		for _, other in pieces do
+			local odef = BuildingConfig.Pieces[other.pieceId]
+			if odef and (odef.kind == "Wall" or odef.kind == "WallDoorway" or odef.kind == "WallWindow" or odef.kind == "WallFrame") then
+				if (other.cframe.Position - cframe.Position).Magnitude < 1.5 then
+					return false, "Socket occupied"
+				end
+			end
+		end
 	end
 
 	local state = {
